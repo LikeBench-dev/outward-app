@@ -1,0 +1,17 @@
+{
+  "protocol": "ss",
+  "passed": true,
+  "markers": {
+    "tcp": 12,
+    "udp": 6,
+    "private_dns": 6,
+    "dns": 511,
+    "dns_failure": 0
+  },
+  "cycles": 100,
+  "retained_tun": false,
+  "bounded_recovery": false,
+  "dual_stack_payload": true,
+  "physical_bootstrap": true,
+  "ipv6_only_upstream": false
+}

@@ -1,0 +1,22 @@
+{
+  "protocol": "ss",
+  "passed": true,
+  "markers": {
+    "tcp": 3,
+    "udp": 3,
+    "private_dns": 0,
+    "dns": 0,
+    "dns_failure": 0
+  },
+  "cold_start": true,
+  "two_copies": true,
+  "real_launcher": true,
+  "tcp_udp": true,
+  "process_death_refresh": true,
+  "missing_profile_setup": true,
+  "permission_setup": true,
+  "auth_error": true,
+  "cancellation": true,
+  "reboot": true,
+  "force_stop_recovery": true
+}

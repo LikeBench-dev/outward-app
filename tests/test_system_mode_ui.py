@@ -4,7 +4,7 @@ from unittest.mock import Mock, patch
 
 os.environ.setdefault('QT_QPA_PLATFORM', 'offscreen')
 
-from PySide6.QtCore import Qt
+from PySide6.QtCore import QPoint, Qt
 from PySide6.QtGui import QAccessible
 from PySide6.QtTest import QTest
 
@@ -25,6 +25,68 @@ class SystemModeUiTests(unittest.TestCase):
         self.card = self.window.dashboard.system
         self.selector = self.card.mode_selector
         self.case.settle(self.window)
+
+    def test_failover_selection_keyboard_priority_and_notification(self):
+        first, second = [fixtures.ConnectionProfile.create(name, fixtures.SHADOWSOCKS_LINK)
+                         for name in ('Первый', 'Второй')]
+        self.window.profiles.extend([first, second])
+        self.window._sync_connections_profiles()
+
+        def select(dialog):
+            self.assertEqual(dialog.profiles.count(), 2)
+            dialog.toggle.click()
+            self.assertFalse(dialog.save.isEnabled())
+            QTest.keyClick(dialog.profiles, Qt.Key.Key_Space)
+            QTest.keyClick(dialog.profiles, Qt.Key.Key_Down)
+            QTest.keyClick(dialog.profiles, Qt.Key.Key_Space)
+            QTest.keyClick(dialog.profiles, Qt.Key.Key_Up, Qt.KeyboardModifier.AltModifier)
+            self.assertTrue(dialog.save.isEnabled())
+            return True
+
+        with patch.object(self.window, '_exec_profile_dialog', side_effect=select):
+            self.window.edit_failover()
+        view = self.window._view('system')
+        self.assertTrue(view.connection.failover_enabled)
+        self.assertEqual(view.connection.fallback_profile_ids, [second.id, first.id])
+        view.status = 'connected'
+        view.runtime = fixtures.RuntimeState(second.id, second.name, 0, 0, '', '')
+        with patch.object(self.window, 'tray_icon', Mock()) as tray:
+            self.window._on_session_changed(view)
+            self.window._on_session_changed(view)
+            tray.showMessage.assert_called_once()
+            self.assertIn(second.name, tray.showMessage.call_args.args[1])
+        self.assertEqual(self.card.profile_caption.text(), 'Резервный профиль')
+        self.assertIn(second.name, self.card.profile_button.text())
+
+    def test_drag_scroll_and_save_backup_priority(self):
+        backups = [fixtures.ConnectionProfile.create(str(i), fixtures.SHADOWSOCKS_LINK) for i in range(10)]
+        self.window.profiles.extend(backups)
+        self.window._sync_connections_profiles()
+        ids = [p.id for p in backups]
+        self.window.controller.configure('system', failover_enabled=True, fallback_profile_ids=ids)
+
+        def drag(dialog):
+            self.case.settle(dialog)
+            queue = dialog.profiles
+            viewport = queue.viewport()
+            bar = queue.verticalScrollBar()
+            self.assertTrue(bar.isVisible())
+            self.assertLess(queue.geometry().bottom(), dialog.save.y())
+            start = QPoint(14, queue.visualItemRect(queue.item(0)).center().y())
+            edge = QPoint(14, viewport.height() - 4)
+            QTest.mousePress(viewport, Qt.MouseButton.LeftButton, pos=start)
+            QTest.mouseMove(viewport, edge)
+            QTest.qWait(170)
+            self.assertGreater(bar.value(), 0)
+            bar.setValue(bar.maximum())
+            QTest.mouseRelease(viewport, Qt.MouseButton.LeftButton, pos=edge)
+            self.assertEqual(dialog.selected_ids(), ids[1:] + ids[:1])
+            dialog.accept()
+            return True
+
+        with patch.object(self.window, '_exec_profile_dialog', side_effect=drag):
+            self.window.edit_failover()
+        self.assertEqual(self.window._view('system').connection.fallback_profile_ids, ids[1:] + ids[:1])
 
     def test_click_and_keyboard_persist_mode_without_starting_a_session(self):
         with patch.object(self.window.controller, 'start') as start:

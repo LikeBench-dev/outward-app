@@ -6,8 +6,9 @@ from typing import Any
 from uuid import uuid4
 import re
 
+from outward_app.core.dns import DnsSettings
 
-LEGACY_DEFAULT_CUSTOM_DNS = "1.1.1.1, 8.8.8.8"
+LEGACY_DEFAULT_CUSTOM_DNS = DnsSettings().remote
 DEFAULT_HTTP_PORT = 27182
 DEFAULT_SOCKS_PORT = 27183
 
@@ -27,7 +28,7 @@ def utc_now_iso() -> str:
 class ConnectionProfile:
     id: str
     name: str
-    link: str
+    link: str = field(repr=False)
     protocol: str = ""
     remark: str = ""
     server: str = ""
@@ -35,6 +36,8 @@ class ConnectionProfile:
     created_at: str = field(default_factory=utc_now_iso)
     updated_at: str = field(default_factory=utc_now_iso)
     last_used_at: str | None = None
+    probe_url: str = ""
+    config_filename: str = ""
 
     @classmethod
     def create(
@@ -45,6 +48,8 @@ class ConnectionProfile:
         server: str = "",
         country_code: str = "",
         protocol: str = "",
+        probe_url: str = "",
+        config_filename: str = "",
     ) -> "ConnectionProfile":
         return cls(
             id=str(uuid4()),
@@ -54,6 +59,8 @@ class ConnectionProfile:
             remark=remark,
             server=server,
             country_code=country_code,
+            probe_url=probe_url,
+            config_filename=config_filename,
         )
 
     @classmethod
@@ -69,6 +76,8 @@ class ConnectionProfile:
             created_at=str(data.get("created_at") or utc_now_iso()),
             updated_at=str(data.get("updated_at") or utc_now_iso()),
             last_used_at=data.get("last_used_at"),
+            probe_url=str(data.get("probe_url") or ""),
+            config_filename=str(data.get("config_filename") or ""),
         )
 
     def to_dict(self) -> dict[str, Any]:
@@ -90,8 +99,15 @@ class AppSettings:
     minimize_to_tray: bool = False
     auto_update_app: bool = False
     language: str = "ru"
-    custom_dns: str = "1.1.1.1, 8.8.8.8"
+    custom_dns: str = LEGACY_DEFAULT_CUSTOM_DNS
+    direct_dns: str = ""
+    bootstrap_dns: str = DnsSettings().bootstrap
+    dns_strategy: str = ""
     theme: str = "dark"
+
+    @property
+    def dns(self) -> DnsSettings:
+        return DnsSettings(self.custom_dns, self.direct_dns, self.bootstrap_dns, self.dns_strategy)
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> "AppSettings":
@@ -122,7 +138,10 @@ class AppSettings:
             minimize_to_tray=bool(data.get("minimize_to_tray", False)),
             auto_update_app=bool(data.get("auto_update_app", data.get("automatic_app_updates", False))),
             language=normalize_language(data.get("language")),
-            custom_dns=str(data.get("custom_dns") or "1.1.1.1, 8.8.8.8"),
+            custom_dns=str(data.get("custom_dns") or LEGACY_DEFAULT_CUSTOM_DNS),
+            direct_dns=str(data.get("direct_dns") or ""),
+            bootstrap_dns=str(data.get("bootstrap_dns") or DnsSettings().bootstrap),
+            dns_strategy=str(data.get("dns_strategy") or ""),
             theme=normalize_theme(data.get("theme")),
         )
 
@@ -171,17 +190,32 @@ class SavedConnection:
     auto_connect: bool = False
     legacy_browser_dir: str = ""
     system_mode: str = "tun"
+    dns_override: DnsSettings | None = None
+    failover_enabled: bool = False
+    fallback_profile_ids: list[str] = field(default_factory=list)
 
     def __post_init__(self) -> None:
+        if self.dns_override is not None:
+            if not isinstance(self.dns_override, DnsSettings):
+                raise ValueError("Некорректные настройки DNS")
+            self.dns_override.validate()
         if not isinstance(self.id, str) or not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", self.id):
             raise ValueError("Некорректный идентификатор подключения")
         if self.kind not in {"system", "window"}:
             raise ValueError("Неизвестный тип подключения")
+        ids = self.fallback_profile_ids
+        if (type(self.failover_enabled) is not bool or not isinstance(ids, list)
+                or any(not isinstance(key, str) or not key for key in ids)
+                or len(set(ids)) != len(ids) or (self.failover_enabled and not ids)
+                or (self.kind != 'system' and (ids or self.failover_enabled))):
+            raise ValueError("Некорректные настройки резервных профилей")
         if (not isinstance(self.system_mode, str) or self.system_mode not in {"tun", "proxy"}
                 or (self.kind == "window" and self.system_mode != "tun")):
             raise ValueError("Неизвестный режим системного подключения")
         if not isinstance(self.profile_id, str) or not isinstance(self.launch_url, str):
             raise ValueError("Некорректные параметры подключения")
+        if self.profile_id in ids:
+            raise ValueError("Основной профиль не может быть резервным")
         if any(not isinstance(value, bool) for value in (self.fixed_ports, self.auto_open_browser, self.auto_connect)):
             raise ValueError("Некорректные переключатели подключения")
         if self.kind == "window" or self.system_mode == "proxy":
@@ -196,6 +230,8 @@ class SavedConnection:
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> "SavedConnection":
+        if data.get('dns_override') is not None:
+            data = dict(data, dns_override=DnsSettings.from_dict(data['dns_override']))
         fields = cls.__dataclass_fields__
         return cls(**{key: value for key, value in data.items() if key in fields})
 

@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from pathlib import Path
+
 from outward_app.ui.i18n import tr
 
 from PySide6.QtCore import QSignalBlocker, QSize, Qt, QTimer
@@ -12,6 +14,8 @@ from PySide6.QtWidgets import (
     QLabel,
     QComboBox,
     QLineEdit,
+    QFileDialog,
+    QScrollArea,
     QListWidget,
     QMessageBox,
     QPushButton,
@@ -22,7 +26,8 @@ from outward_app.core.connections import ParsedConnection, parse_connection, san
 from outward_app.core.countries import country_options, guess_country_code, normalize_country_code
 from outward_app.core.models import ConnectionProfile
 from outward_app.ui.country_flags import country_icon
-from outward_app.ui.widgets import CloseButton, PlusBadge
+from outward_app.ui.widgets import CloseButton, PlusBadge, ElidedLabel
+from outward_app.core.wireguard import MAX_CONFIG_BYTES, is_full_tunnel, validate_probe
 
 
 class ProfileDialog(QDialog):
@@ -35,6 +40,9 @@ class ProfileDialog(QDialog):
         self.setFixedWidth(460)
         self.profile = profile
         self.parsed: ParsedConnection | None = None
+        self._input_protocol = "vless"
+        self._wireguard_text = ""
+        self._config_filename = ""
         self.country_options = [(tr('Определить автоматически'), "")] + [(f"{code} {name}", code) for code, name in country_options()]
 
         root = QVBoxLayout(self)
@@ -63,6 +71,23 @@ class ProfileDialog(QDialog):
         header.addWidget(close_button)
         layout.addLayout(header)
 
+        self.panel_layout, self.header_layout = layout, header
+        self.form = QFrame()
+        self.form.setObjectName('profileForm')
+        self.form_scroll = QScrollArea()
+        self.form_scroll.setObjectName('profileFormScroll')
+        self.form_scroll.viewport().setObjectName('profileFormViewport')
+        self.form_scroll.setFrameShape(QFrame.Shape.NoFrame)
+        self.form_scroll.setWidgetResizable(True)
+        self.form_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self.form_scroll.setMinimumHeight(100)
+        self.form_scroll.setWidget(self.form)
+        layout.addWidget(self.form_scroll, 1)
+        layout = QVBoxLayout(self.form)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(14)
+        self.form_layout = layout
+
         protocol_label = QLabel(tr('Протокол'))
         protocol_label.setObjectName("fieldLabel")
         layout.addWidget(protocol_label)
@@ -72,16 +97,16 @@ class ProfileDialog(QDialog):
         self.protocol_buttons = {}
         for protocol, title, available in (
             ('vless', 'VLESS', True), ('shadowsocks', 'SHADOWSOCKS', True),
-            ('wireguard', 'WIREGUARD', False), ('trojan', 'TROJAN', False), ('vmess', 'VMESS', False),
+            ('wireguard', 'WIREGUARD', True), ('trojan', 'TROJAN', False), ('vmess', 'VMESS', False),
         ):
             button = QPushButton(title)
             button.setObjectName('protocolPill')
             button.setCheckable(True)
             button.setEnabled(available)
-            if available:
+            if protocol == 'wireguard':
+                hint = tr('Доступен. Выберите конфигурационный файл .conf.')
+            elif available:
                 hint = tr('Доступен. При вводе ссылки протокол определяется автоматически.')
-            elif protocol == 'wireguard':
-                hint = tr('Добавление конфигурации WireGuard в этом диалоге пока недоступно.')
             else:
                 hint = tr('Этот протокол пока не поддерживается.')
             button.setToolTip(hint)
@@ -90,10 +115,12 @@ class ProfileDialog(QDialog):
             self.protocol_group.addButton(button)
             self.protocol_buttons[protocol] = button
             protocol_row.addWidget(button)
+            button.clicked.connect(lambda _checked=False, value=protocol: self._choose_protocol(value))
         self.protocol_buttons['vless'].setChecked(True)
         layout.addLayout(protocol_row)
 
         link_label = QLabel(tr('Вставьте ссылку подключения'))
+        self.link_label = link_label
         link_label.setObjectName("fieldLabel")
         layout.addWidget(link_label)
 
@@ -117,6 +144,35 @@ class ProfileDialog(QDialog):
         link_layout.addWidget(self.link_edit, 1)
         link_layout.addWidget(paste_button)
         layout.addWidget(link_frame)
+
+        self.file_label = QLabel(tr('Конфигурационный файл WireGuard'))
+        self.file_label.setObjectName('fieldLabel')
+        layout.addWidget(self.file_label)
+        self.file_frame = QFrame()
+        self.file_frame.setObjectName('inputShell')
+        file_layout = QHBoxLayout(self.file_frame)
+        file_layout.setContentsMargins(10, 6, 6, 6)
+        file_layout.setSpacing(8)
+        self.file_name = ElidedLabel(tr('Файл не выбран'))
+        self.file_name.setAccessibleName(tr('Файл WireGuard'))
+        self.import_button = QPushButton(tr('Выбрать .conf'))
+        self.import_button.setObjectName('ghostButton')
+        self.import_button.clicked.connect(self.import_wireguard)
+        file_layout.addWidget(self.file_name, 1)
+        file_layout.addWidget(self.import_button)
+        layout.addWidget(self.file_frame)
+
+        self.probe_label = QLabel(tr('Ресурс проверки раздельного туннеля'))
+        self.probe_label.setObjectName('fieldLabel')
+        self.probe_edit = QLineEdit()
+        self.probe_edit.setPlaceholderText('http://10.0.0.1:8080/health')
+        self.probe_edit.setAccessibleName(tr('Ресурс проверки раздельного туннеля'))
+        self.probe_edit.setToolTip(tr('Укажите http://IP:порт/путь или https://IP/путь внутри AllowedIPs. Проверяется ответ HTTP; HTTPS также проверяет сертификат.'))
+        self.probe_label.setBuddy(self.probe_edit)
+        layout.addWidget(self.probe_label)
+        layout.addWidget(self.probe_edit)
+        self.probe_label.hide()
+        self.probe_edit.hide()
 
         self.summary = QLabel('')
         self.summary.setObjectName('profileSummary')
@@ -156,20 +212,72 @@ class ProfileDialog(QDialog):
         submit_button.clicked.connect(self.accept)
         actions.addWidget(cancel_button)
         actions.addWidget(submit_button)
-        layout.addLayout(actions)
+        self.panel_layout.addLayout(actions)
+        self.actions_layout = actions
 
         self.validation_timer = QTimer(self)
         self.validation_timer.setSingleShot(True)
         self.validation_timer.setInterval(300)
         self.validation_timer.timeout.connect(lambda: self.validate_link(show_success=False))
         self.link_edit.textChanged.connect(self._link_changed)
+        self.probe_edit.textChanged.connect(lambda: self.validation_timer.start())
 
         if profile:
+            self.probe_edit.setText(profile.probe_url)
             self.name_edit.setText(profile.name)
-            self.link_edit.setText(profile.link)
+            try:
+                wireguard = parse_connection(profile.link).protocol == 'wireguard'
+            except ValueError:
+                wireguard = profile.protocol == 'wireguard'
+            if wireguard:
+                self._input_protocol = 'wireguard'
+                self._wireguard_text = profile.link
+                self._config_filename = profile.config_filename
+                self.file_name.setText(self._config_filename or tr('Сохранённая конфигурация'))
+            else:
+                self.link_edit.setText(profile.link)
             self._set_country(profile.country_code or self._guess_country(profile.name, profile.remark, profile.server))
+        self._show_input()
+        if profile:
             self.validate_link(show_success=False)
-        self.link_edit.setFocus()
+        (self.import_button if self._input_protocol == 'wireguard' else self.link_edit).setFocus()
+        self._fit_height()
+
+    def _show_input(self):
+        wireguard = self._input_protocol == 'wireguard'
+        self.link_label.setVisible(not wireguard)
+        self.link_frame.setVisible(not wireguard)
+        self.file_label.setVisible(wireguard)
+        self.file_frame.setVisible(wireguard)
+        self.probe_label.hide()
+        self.probe_edit.hide()
+
+    def _choose_protocol(self, protocol):
+        self._input_protocol = protocol
+        self._select_detected_protocol(protocol)
+        self.parsed = None
+        self._show_input()
+        self.summary.hide()
+        self._set_link_error(False)
+        if (self._wireguard_text if protocol == 'wireguard' else self.link_edit.text()).strip():
+            self.validate_link(show_success=False)
+        else:
+            self._fit_height()
+        (self.import_button if protocol == 'wireguard' else self.link_edit).setFocus()
+
+    def _source_text(self):
+        return (self._wireguard_text if self._input_protocol == 'wireguard' else self.link_edit.text()).strip()
+
+    def _fit_height(self):
+        self.ensurePolished()
+        self.form_layout.activate()
+        self.form.setMinimumHeight(self.form_layout.sizeHint().height())
+        margins = self.panel_layout.contentsMargins()
+        panel_margins = self.panel_layout.parentWidget().contentsMargins()
+        height = (self.form_layout.sizeHint().height() + self.header_layout.sizeHint().height()
+                  + self.actions_layout.sizeHint().height() + margins.top() + margins.bottom()
+                  + 2 * self.panel_layout.spacing() + panel_margins.top() + panel_margins.bottom())
+        self.resize(self.width(), min(height, self.screen().availableGeometry().height() - 40))
 
     def _link_changed(self) -> None:
         self.parsed = None
@@ -181,6 +289,46 @@ class ProfileDialog(QDialog):
             self.validation_timer.start()
         else:
             self.validation_timer.stop()
+        self._fit_height()
+
+    def import_wireguard(self):
+        filename, _ = QFileDialog.getOpenFileName(self, tr('Загрузить WireGuard'), '', 'WireGuard (*.conf)')
+        if not filename:
+            return
+        def show_error(reason):
+            self.summary.setText(tr('Не удалось загрузить WireGuard: {0}', reason))
+            self.summary.show()
+            self._fit_height()
+
+        if Path(filename).suffix.lower() != '.conf':
+            show_error(tr('Выберите файл с расширением .conf.'))
+            return
+        try:
+            with open(filename, 'rb') as source:
+                content = source.read(MAX_CONFIG_BYTES + 1)
+        except OSError:
+            show_error(tr('Не удалось прочитать файл. Проверьте доступ к нему.'))
+            return
+        if len(content) > MAX_CONFIG_BYTES:
+            show_error(tr('Файл превышает допустимый размер 24 КиБ.'))
+            return
+        try:
+            text = content.decode('utf-8-sig')
+        except UnicodeError:
+            show_error(tr('Сохраните конфигурацию в кодировке UTF-8.'))
+            return
+        try:
+            from outward_app.core.connections import parse_wireguard_config
+            parse_wireguard_config(text)
+        except ValueError as exc:
+            show_error(sanitize_connection_error(str(exc)).removeprefix('WireGuard: '))
+            return
+        self._wireguard_text = text
+        self._config_filename = Path(filename).name
+        self.file_name.setText(self._config_filename)
+        self._input_protocol = 'wireguard'
+        self._show_input()
+        self.validate_link(show_success=False)
 
     def _select_detected_protocol(self, protocol: str | None) -> None:
         self.protocol_group.setExclusive(False)
@@ -189,9 +337,10 @@ class ProfileDialog(QDialog):
         self.protocol_group.setExclusive(True)
 
     def _set_link_error(self, invalid: bool) -> None:
-        self.link_frame.setProperty('invalid', 'true' if invalid else 'false')
-        self.link_frame.style().unpolish(self.link_frame)
-        self.link_frame.style().polish(self.link_frame)
+        frame = self.file_frame if self._input_protocol == 'wireguard' else self.link_frame
+        frame.setProperty('invalid', 'true' if invalid else 'false')
+        frame.style().unpolish(frame)
+        frame.style().polish(frame)
 
     def paste_link(self) -> None:
         self.link_edit.setText(QApplication.clipboard().text().strip())
@@ -205,14 +354,25 @@ class ProfileDialog(QDialog):
 
     def validate_link(self, show_success: bool = True) -> bool:
         self.validation_timer.stop()
-        link = self.link_edit.text().strip()
+        link = self._source_text()
         self.parsed = None
         try:
             self.parsed = parse_connection(link)
+            wg = self.parsed.protocol == 'wireguard'
+            if wg and self._input_protocol != 'wireguard':
+                raise ValueError(tr('Для WireGuard выберите конфигурационный файл .conf.'))
+            self._input_protocol = self.parsed.protocol
+            self._show_input()
+            if wg:
+                split = not is_full_tunnel(self.parsed.data)
+                self.probe_label.setVisible(split or bool(self.probe_edit.text().strip()))
+                self.probe_edit.setVisible(split or bool(self.probe_edit.text().strip()))
+                validate_probe(self.parsed.data, self.probe_edit.text().strip())
         except Exception as exc:
-            self._select_detected_protocol(None)
+            self.parsed = None
+            self._select_detected_protocol('wireguard' if self._input_protocol == 'wireguard' else None)
             if not link:
-                reason = tr('Вставьте ссылку подключения.')
+                reason = tr('Выберите конфигурационный файл .conf.') if self._input_protocol == 'wireguard' else tr('Вставьте ссылку подключения.')
             elif str(exc) == 'Unsupported connection profile format':
                 reason = tr('Формат не распознан. Используйте полную ссылку vless://… или ss://….')
             else:
@@ -220,6 +380,7 @@ class ProfileDialog(QDialog):
             self.summary.setText(reason)
             self.summary.show()
             self._set_link_error(True)
+            self._fit_height()
             return False
 
         self._set_link_error(False)
@@ -233,8 +394,17 @@ class ProfileDialog(QDialog):
         if server_name:
             summary.append(f"SNI: {server_name}")
         summary.append(tr('Описание: {0}', remark))
+        if self.parsed.protocol == 'wireguard':
+            summary = [tr('Сервер: {0}:{1}', self.parsed.server, self.parsed.port),
+                       tr('Режим: полный туннель') if is_full_tunnel(self.parsed.data) else tr('Режим: раздельный туннель'),
+                       tr('DNS: {0}', ', '.join(self.parsed.data.get('dns', [])) or tr('из настроек приложения'))]
+            if len(self.parsed.data['peers']) > 1:
+                summary.append(tr('Узлов: {0}', len(self.parsed.data['peers'])))
+            if not is_full_tunnel(self.parsed.data):
+                summary.append(tr('В TUN идут только AllowedIPs; остальной системный трафик идёт напрямую.'))
         self.summary.setText("\n".join(summary))
         self.summary.show()
+        self._fit_height()
         guessed_country = self._guess_country(self.name_edit.text(), remark, self.parsed.server)
         if guessed_country and not self.country_combo.currentData():
             self._set_country(guessed_country)
@@ -243,7 +413,7 @@ class ProfileDialog(QDialog):
         return True
     def accept(self) -> None:
         if not self.validate_link(show_success=False):
-            self.link_edit.setFocus()
+            (self.import_button if self._input_protocol == 'wireguard' else self.link_edit).setFocus()
             return
 
         name = self.name_edit.text().strip()
@@ -253,23 +423,27 @@ class ProfileDialog(QDialog):
         super().accept()
 
     def build_profile(self) -> ConnectionProfile:
-        parsed = self.parsed or parse_connection(self.link_edit.text().strip())
+        parsed = self.parsed or parse_connection(self._source_text())
         if self.profile:
             profile = self.profile
             profile.name = self.name_edit.text().strip()
-            profile.link = self.link_edit.text().strip()
+            profile.link = self._source_text()
             profile.remark = parsed.remark or ""
             profile.server = parsed.server or ""
             profile.protocol = parsed.protocol
             profile.country_code = normalize_country_code(str(self.country_combo.currentData() or ""))
+            profile.probe_url = self.probe_edit.text().strip() if parsed.protocol == 'wireguard' else ''
+            profile.config_filename = self._config_filename if parsed.protocol == 'wireguard' else ''
             return profile
         return ConnectionProfile.create(
             name=self.name_edit.text().strip(),
-            link=self.link_edit.text().strip(),
+            link=self._source_text(),
             remark=parsed.remark or "",
             server=parsed.server or "",
             country_code=normalize_country_code(str(self.country_combo.currentData() or "")),
             protocol=parsed.protocol,
+            probe_url=self.probe_edit.text().strip() if parsed.protocol == 'wireguard' else '',
+            config_filename=self._config_filename if parsed.protocol == 'wireguard' else '',
         )
 class LaunchSitesDialog(QDialog):
     def __init__(self, parent=None, sites: list[str] | None = None) -> None:

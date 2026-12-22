@@ -22,6 +22,7 @@ from outward_app.ui.dialogs import LaunchSitesDialog, ProfileDialog
 from outward_app.ui.country_flags import CountryFlagBadge, country_icon
 from outward_app.core.sessions import SessionView
 from outward_app.ui.connection_dialog import ConnectionDialog
+from outward_app.ui.dns_dialog import DnsDialog
 from outward_app.ui.styles import APP_STYLE
 from outward_app.ui.widgets import install_pointer_cursors
 
@@ -109,6 +110,72 @@ class UiTests(unittest.TestCase):
         widget.show()
         for _ in range(4):
             self.app.processEvents()
+
+    def test_dns_editor_switch_validation_and_reconnect_scope(self):
+        window = self.window()
+        controller = window.controller
+        first = controller.collection.windows[0]
+        def customize(dialog):
+            self.assertIsInstance(dialog, DnsDialog)
+            self.assertTrue(dialog.inherit.isChecked())
+            self.assertFalse(dialog.remote.isEnabled())
+            dialog.inherit.click()
+            dialog.remote.setText('9.9.9.9')
+            dialog.bootstrap.setText('https://bootstrap.invalid/dns-query')
+            dialog.accept()
+            self.assertFalse(dialog.error.isHidden())
+            self.assertFalse(dialog.result())
+            dialog.bootstrap.setText('77.88.8.8')
+            dialog.inherit.click()
+            self.assertEqual(dialog.remote.text(), window.settings.custom_dns)
+            dialog.inherit.click()
+            self.assertEqual(dialog.remote.text(), '9.9.9.9')
+            dialog.accept()
+            return dialog.result()
+
+        with patch.object(window, '_exec_profile_dialog', side_effect=customize), \
+                patch.object(ui.QMessageBox, 'question', return_value=ui.QMessageBox.StandardButton.No) as question, \
+                patch.object(controller, 'stop') as stop:
+            controller.entries[first.id].view.status = 'connected'
+            controller.entries['system'].view.status = 'connected'
+            window.edit_connection_dns(first.id)
+            question.assert_called_once()
+            stop.assert_not_called()
+            self.assertEqual(first.dns_override.remote, '9.9.9.9')
+            question.return_value = ui.QMessageBox.StandardButton.Yes
+            window.dns_edit.setText('8.8.4.4')
+            window.save_settings()
+            stop.assert_called_once_with('system', restart=True)
+            stop.reset_mock()
+            def inherit(dialog):
+                dialog.inherit.click()
+                dialog.accept()
+                return dialog.result()
+            with patch.object(window, '_exec_profile_dialog', side_effect=inherit):
+                window.edit_connection_dns(first.id)
+            stop.assert_called_once_with(first.id, restart=True)
+            self.assertIsNone(first.dns_override)
+            for entry in controller.entries.values():
+                entry.view.status = 'offline'
+
+    def test_shared_dns_editor_keeps_changes_in_form_until_save(self):
+        window = self.window()
+        def edit(dialog):
+            self.assertIsNone(dialog.inherit)
+            dialog.remote.setText('https://dns.google/dns-query')
+            dialog.direct.setText('https://direct.invalid/dns-query')
+            dialog.bootstrap.setText('77.88.8.8')
+            dialog.strategy.setCurrentIndex(dialog.strategy.findData('prefer_ipv6'))
+            dialog.accept()
+            return dialog.result()
+        with patch.object(window, '_exec_profile_dialog', side_effect=edit):
+            window.edit_shared_dns()
+        self.assertEqual(window.settings.direct_dns, '')
+        window.save_settings()
+        self.assertEqual(window.settings.dns.strategy, 'prefer_ipv6')
+        self.assertEqual(window.settings.dns.remote, 'https://dns.google/dns-query')
+        self.assertEqual(window.settings.dns.direct, 'https://direct.invalid/dns-query')
+        self.assertEqual(window.settings.dns.bootstrap, '77.88.8.8')
 
     def test_autostart_reveals_independent_multi_connection_choices(self):
         sync_windows_startup = ui.MainWindow._sync_windows_startup
@@ -704,6 +771,40 @@ print('1000 background log refreshes and 100 update thread cleanups completed')
         self.assertFalse(card.message.isVisible())
         self.assertTrue(card.error_indicator.isHidden())
 
+    def test_window_health_warning_stays_on_flag_until_recovery(self):
+        window = self.window()
+        self.settle(window)
+        view = window._view(window.controller.collection.windows[0].id)
+        view.status = 'connected'
+        view.runtime = RuntimeState(window.profiles[0].id, 'Germany', 18080, 18081, '', '')
+        card = window.dashboard.cards[view.connection.id]
+        window._on_session_changed(view)
+        self.settle(window)
+        country = card.logo.toolTip()
+        height, browser = card.height(), card.open_browser.geometry()
+        view.message = 'Нет ответа через подключение. Проверьте сервер и DNS. TimeoutError, TimeoutError'
+        for state in ('connected', 'reconnecting'):
+            view.status = state
+            window._on_session_changed(view)
+            self.settle(window)
+            indicator = card.error_indicator
+            self.assertTrue(indicator.isVisible())
+            self.assertIs(indicator.parentWidget(), card.logo)
+            self.assertEqual(indicator.pos(), card.logo.rect().topLeft())
+            self.assertIn('DNS', indicator.toolTip())
+            self.assertNotIn('TimeoutError', indicator.toolTip())
+            self.assertIn('Предупреждение', indicator.accessibleName())
+            self.assertEqual(card.logo.toolTip(), country)
+            self.assertTrue(card.message.isHidden())
+            self.assertEqual(card.height(), height)
+            self.assertEqual(card.open_browser.geometry(), browser)
+            self.assertLess(browser.bottom(), card.url.y())
+            self.assertLess(card.url.geometry().bottom(), card.auto_group.y())
+        view.status, view.message = 'connected', ''
+        window._on_session_changed(view)
+        self.assertTrue(indicator.isHidden())
+        self.assertEqual(indicator.toolTip(), '')
+
     def test_window_error_tooltip_keeps_card_compact_and_clears_on_retry(self):
         from PySide6.QtCore import QPoint
         from PySide6.QtGui import QHelpEvent
@@ -916,12 +1017,136 @@ case.doCleanups()
         self.assertEqual(set(dialog.protocol_buttons), {'vless', 'shadowsocks', 'wireguard', 'trojan', 'vmess'})
         for protocol, button in dialog.protocol_buttons.items():
             self.assertTrue(button.isVisible())
-            self.assertEqual(button.isEnabled(), protocol in ('vless', 'shadowsocks'))
+            self.assertEqual(button.isEnabled(), protocol in ('vless', 'shadowsocks', 'wireguard'))
             self.assertTrue(button.toolTip())
             self.assertLessEqual(button.mapTo(dialog, button.rect().bottomRight()).x(), dialog.width() - 24)
         dialog.link_edit.setText(SHADOWSOCKS_LINK)
         dialog.validate_link(show_success=False)
         self.assertTrue(dialog.protocol_buttons['shadowsocks'].isChecked())
+
+    def test_wireguard_file_import_split_probe_and_edit_roundtrip(self):
+        import tempfile
+        from test_wireguard import config
+        dialog = self.track(ProfileDialog())
+        source = config('10.24.0.0/16', '10.24.0.1')
+        QTest.mouseClick(dialog.protocol_buttons['wireguard'], Qt.MouseButton.LeftButton)
+        self.assertTrue(dialog.link_frame.isHidden())
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / 'private.conf'
+            path.write_text(source, encoding='utf-8')
+            with patch('outward_app.ui.dialogs.QFileDialog.getOpenFileName', return_value=(str(path), '')):
+                dialog.import_wireguard()
+        self.assertEqual(dialog.link_edit.text(), '')
+        self.assertEqual(dialog.file_name.text(), 'private.conf')
+        self.assertFalse(dialog.validate_link(show_success=False))
+        self.assertFalse(dialog.probe_edit.isHidden())
+        self.assertIn('ресурс проверки', dialog.summary.text())
+        dialog.probe_edit.setText('http://10.24.0.1:8080/health')
+        self.assertTrue(dialog.validate_link(show_success=False))
+        self.assertIn('раздельный туннель', dialog.summary.text())
+        dialog.accept()
+        profile = dialog.build_profile()
+        self.assertEqual(profile.protocol, 'wireguard')
+        self.assertEqual(profile.link.splitlines(), source.strip().splitlines())
+        self.assertEqual(profile.config_filename, 'private.conf')
+        self.assertEqual(profile.probe_url, 'http://10.24.0.1:8080/health')
+        edited = self.track(ProfileDialog(profile=profile))
+        self.assertEqual(edited.probe_edit.text(), profile.probe_url)
+        self.assertTrue(edited.validate_link(show_success=False))
+        self.assertTrue(edited.link_frame.isHidden())
+        self.assertEqual(edited.link_edit.text(), '')
+        self.settle(edited)
+        for button in edited.findChildren(QPushButton):
+            if button.isVisible():
+                self.assertLessEqual(button.mapTo(edited, button.rect().bottomRight()).y(), edited.height())
+
+    def test_wireguard_file_import_rejects_invalid_without_replacing_draft(self):
+        import tempfile
+        from test_wireguard import config
+        dialog = self.track(ProfileDialog())
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / 'synthetic.conf'
+            path.write_text(config(), encoding='utf-8-sig')
+            with patch('outward_app.ui.dialogs.QFileDialog.getOpenFileName', return_value=(str(path), '')):
+                dialog.import_wireguard()
+                self.assertTrue(dialog.validate_link(show_success=False))
+                original = dialog._source_text()
+                path.write_text('secret-invalid-source', encoding='utf-8')
+                dialog.import_wireguard()
+                self.assertEqual(dialog._source_text(), original)
+                self.assertNotIn('secret-invalid-source', dialog.summary.text())
+
+    def test_wireguard_import_ipv4_interface_with_dual_allowed_ips(self):
+        import tempfile
+        from test_wireguard import config
+        dialog = self.track(ProfileDialog())
+        source = config().replace(', fd24::2/128', '')
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / 'Germany.conf'
+            path.write_text(source, encoding='utf-8')
+            with patch('outward_app.ui.dialogs.QFileDialog.getOpenFileName', return_value=(str(path), '')):
+                dialog.import_wireguard()
+        self.assertTrue(dialog.validate_link(show_success=False))
+        self.assertTrue(dialog.link_frame.isHidden())
+        self.assertTrue(dialog.probe_edit.isHidden())
+        self.assertEqual(dialog.file_name.text(), 'Germany.conf')
+        dialog.accept()
+        self.assertEqual(dialog.result(), QDialog.DialogCode.Accepted)
+        self.assertIn('AllowedIPs = 0.0.0.0/0, ::/0', dialog.build_profile().link)
+
+    def test_wireguard_import_errors_identify_the_cause_without_source_secrets(self):
+        import tempfile
+        from test_wireguard import config, key
+        dialog = self.track(ProfileDialog(profile=ConnectionProfile.create('WG', config(), protocol='wireguard')))
+        original = dialog._source_text()
+        cases = [
+            ('invalid.conf', config().replace(key(1), 'private-secret-value').encode(), 'PrivateKey'),
+            ('large.conf', b'x' * 24577, '24 КиБ'),
+            ('encoding.conf', b'\xff\xfe[\0I\0', 'UTF-8'),
+            ('wrong.txt', config().encode(), '.conf'),
+            ('missing.conf', None, 'прочитать'),
+        ]
+        with tempfile.TemporaryDirectory() as directory:
+            for filename, payload, expected in cases:
+                with self.subTest(filename=filename):
+                    path = Path(directory) / filename
+                    if payload is not None:
+                        path.write_bytes(payload)
+                    with patch('outward_app.ui.dialogs.QFileDialog.getOpenFileName', return_value=(str(path), '')):
+                        dialog.import_wireguard()
+                    self.assertIn(expected, dialog.summary.text())
+                    self.assertNotIn('private-secret-value', dialog.summary.text())
+                    self.assertNotIn(key(1), dialog.summary.text())
+                    self.assertEqual(dialog._source_text(), original)
+
+    def test_wireguard_existing_full_profile_hides_keys_and_split_settings(self):
+        from test_wireguard import config, key
+        profile = ConnectionProfile.create('WG', config(), protocol='wireguard')
+        dialog = self.track(ProfileDialog(profile=profile))
+        self.settle(dialog)
+        self.assertTrue(dialog.link_frame.isHidden())
+        self.assertTrue(dialog.probe_edit.isHidden())
+        self.assertTrue(dialog.probe_label.isHidden())
+        self.assertEqual(dialog.link_edit.text(), '')
+        self.assertEqual(dialog.file_name.text(), 'Сохранённая конфигурация')
+        if dialog.height() < dialog.screen().availableGeometry().height() - 40:
+            self.assertEqual(dialog.form_scroll.verticalScrollBar().maximum(), 0)
+        self.assertNotIn(key(1), dialog.summary.text())
+        dialog.accept()
+        self.assertEqual(dialog.build_profile().link, profile.link.strip())
+
+    def test_wireguard_switch_preserves_the_link_draft_and_file_draft(self):
+        from test_wireguard import config
+        dialog = self.track(ProfileDialog(profile=ConnectionProfile.create('WG', config(), protocol='wireguard')))
+        dialog._choose_protocol('shadowsocks')
+        dialog.link_edit.setText(SHADOWSOCKS_LINK)
+        self.assertTrue(dialog.validate_link(show_success=False))
+        dialog._choose_protocol('wireguard')
+        self.assertTrue(dialog.link_frame.isHidden())
+        self.assertTrue(dialog.validate_link(show_success=False))
+        dialog._choose_protocol('shadowsocks')
+        self.assertEqual(dialog.link_edit.text(), SHADOWSOCKS_LINK)
+        self.assertFalse(dialog.link_frame.isHidden())
 
     def test_pointer_cursor_for_buttons_profile_items_and_menu_actions(self):
         window = self.window()

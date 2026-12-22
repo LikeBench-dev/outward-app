@@ -196,12 +196,14 @@ class SystemProxyLease:
         with _journal_lock(self.path):
             self._recover_locked()
 
-    def acquire(self, http_port):
+    def acquire(self, http_port, *, expected=None):
         if type(http_port) is not int or not 1024 <= http_port <= 65535:
             raise ValueError('Некорректный порт системного прокси')
         with _journal_lock(self.path):
             self._recover_locked()
             original = self._backend().read()
+            if expected is not None and original != expected:
+                raise OSError('Настройки прокси Windows изменены. Системное подключение остановлено.')
             applied = ProxySettings(3, f'http=127.0.0.1:{http_port};https=127.0.0.1:{http_port}',
                                     '<local>;localhost;127.*;[::1]', '')
             self.token = uuid4().hex
@@ -220,6 +222,7 @@ class SystemProxyLease:
             self._backend().write(applied)
             if self._backend().read() != applied:
                 raise OSError('Windows не применила настройки системного прокси')
+            return original
 
     def is_owned(self):
         with _journal_lock(self.path):
@@ -335,8 +338,8 @@ class SystemProxyManager:
     def __getattr__(self, name):
         return getattr(self.manager, name)
 
-    def activate(self, http_port):
-        self.lease.acquire(http_port)
+    def activate(self, http_port, *, expected=None):
+        self.original = self.lease.acquire(http_port, expected=expected)
 
     def stop(self):
         self.lease.release()

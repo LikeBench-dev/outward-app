@@ -180,20 +180,26 @@ QListWidget#launchSiteList::item:hover {
 QWidget#autoConnectSettings {
     background: transparent;
 }
-QListWidget#autoConnectList {
+QListWidget#autoConnectList, QListWidget#fallbackList {
     background: $input;
     border: 1px solid $border;
     border-radius: 4px;
     padding: 3px;
 }
-QListWidget#autoConnectList:focus {
+QListWidget#autoConnectList:focus, QListWidget#fallbackList:focus {
     border-color: $accent;
+}
+QListWidget#fallbackList::item {
+    padding: 0 8px 0 30px;
+    border-radius: 4px;
+    color: $text;
 }
 QListWidget#autoConnectList::item {
     min-height: 28px;
     color: $text;
 }
-QListWidget#autoConnectList::item:hover, QListWidget#autoConnectList::item:focus {
+QListWidget#autoConnectList::item:hover, QListWidget#autoConnectList::item:focus,
+QListWidget#fallbackList::item:selected, QListWidget#fallbackList::item:hover {
     background: $selection;
 }
 QListWidget#autoConnectList::item:disabled {
@@ -259,10 +265,14 @@ QPlainTextEdit#logConsole {
     border-radius: 8px;
     padding: 14px;
 }
-QLineEdit#flatLineEdit {
+QLineEdit#flatLineEdit, QPlainTextEdit#flatLineEdit {
     background: transparent;
     border: none;
     padding: 8px 10px;
+}
+QScrollArea#profileFormScroll, QWidget#profileFormViewport, QFrame#profileForm {
+    background: $panel;
+    border: none;
 }
 QFrame#inputShell {
     background: $input;
@@ -711,6 +721,10 @@ QMenu::item:selected { background: $selection; color: $text; }
 QMenu::item:disabled { color: $disabled_text; }
 QMenu::separator { height: 1px; background: $border; margin: 4px 6px; }
 QListWidget#autoConnectList::indicator { width: 14px; height: 14px; }
+QListWidget#fallbackList::indicator:unchecked {
+    border: 1px solid $control_border;
+    border-radius: 2px;
+}
 QWidget#themeSelector { background: transparent; }
 QPushButton#themeOption {
     background: $input;

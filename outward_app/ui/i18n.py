@@ -38,6 +38,17 @@ def tr(source: str, *args) -> str:
     return text.format(*args) if args else text
 
 
+def window_message(text: str) -> str:
+    # Route checks append one exception name per target to the shared diagnostic.
+    prefix = 'Нет ответа через подключение. Проверьте сервер и DNS. '
+    if not text.startswith(prefix):
+        return tr(text)
+    details = text.removeprefix(prefix)
+    if set(details.split(', ')) == {'TimeoutError'}:
+        return tr('Время ожидания ответа истекло.\nПроверьте сервер и настройки DNS.')
+    return tr('Нет ответа через подключение. Проверьте сервер и DNS.\n{0}', details)
+
+
 def traffic_text(value: int | None) -> str:
     from outward_app.core.traffic import format_traffic
 
@@ -49,6 +60,57 @@ def traffic_text(value: int | None) -> str:
 
 
 ENGLISH = {
+    'Резервные профили…': 'Backup profiles…',
+    'Резервные профили': 'Backup profiles',
+    'Резервный профиль': 'Backup profile',
+    'Автоматическая смена профиля': 'Switch profiles automatically',
+    'После 30 секунд без связи Outward проверит отмеченные профили по очереди. Меняйте порядок перетаскиванием.':
+        'After 30 seconds offline, Outward will try the checked profiles from top to bottom. Drag rows to change the order.',
+    'Добавьте ещё один профиль, чтобы использовать его при обрыве связи.':
+        'Add another profile to use if the connection drops.',
+    'Порядок переключения': 'Failover order',
+    'Выбрано {0} из {1}': '{0} of {1} selected',
+    'Пробел — отметить профиль. Alt и стрелки вверх или вниз — переместить.':
+        'Press Space to select a profile. Use Alt and the up or down arrow to move it.',
+    'Выбран резервный профиль «{0}».': 'Switched to backup profile “{0}”.',
+    'Восстанавливаем связь с текущим профилем…': 'Reconnecting with the current profile…',
+    'Пробуем следующий резервный профиль…': 'Trying the next backup profile…',
+    'Нет связи. Повторим попытку через 60 секунд.': 'No connection. Retrying in 60 seconds.',
+    'Выберите существующие резервные профили': 'Select existing backup profiles',
+    '\nПрофиль также исчезнет из списка резервных.': '\nThis will also remove the profile from the backup list.',
+    'Настройки прокси Windows изменены. Системное подключение остановлено.':
+        'Windows proxy settings have changed. The system connection has stopped.',
+    "Не удалось загрузить WireGuard: {0}": "Could not import WireGuard: {0}",
+    "Выберите файл с расширением .conf.": "Choose a file with the .conf extension.",
+    "Не удалось прочитать файл. Проверьте доступ к нему.": "Could not read the file. Check that it is accessible.",
+    "Файл превышает допустимый размер 24 КиБ.": "The file exceeds the 24 KiB size limit.",
+    "Сохраните конфигурацию в кодировке UTF-8.": "Save the configuration using UTF-8 encoding.",
+    "Конфигурационный файл WireGuard": "WireGuard configuration file",
+    "Файл не выбран": "No file selected",
+    "Файл WireGuard": "WireGuard file",
+    "Выбрать .conf": "Choose .conf",
+    "Сохранённая конфигурация": "Saved configuration",
+    "Выберите конфигурационный файл .conf.": "Choose a .conf configuration file.",
+    "Для WireGuard выберите конфигурационный файл .conf.": "For WireGuard, choose a .conf configuration file.",
+    "Доступен. Выберите конфигурационный файл .conf.": "Available. Choose a .conf configuration file.",
+    "Режим: полный туннель": "Mode: full tunnel",
+    "Режим: раздельный туннель": "Mode: split tunnel",
+    "DNS: {0}": "DNS: {0}",
+    "из настроек приложения": "from app settings",
+    "Узлов: {0}": "Peers: {0}",
+    "В TUN идут только AllowedIPs; остальной системный трафик идёт напрямую.": "TUN captures AllowedIPs only; other system traffic goes directly.",
+    "Ссылка подключения или конфигурация WireGuard": "Connection link or WireGuard configuration",
+    "vless://… / ss://… / [Interface]…": "vless://… / ss://… / [Interface]…",
+    "Загрузить .conf": "Import .conf",
+    "Загрузить WireGuard": "Import WireGuard",
+    "Ресурс проверки раздельного туннеля": "Split tunnel check target",
+    "Укажите http://IP:порт/путь или https://IP/путь внутри AllowedIPs. Проверяется ответ HTTP; HTTPS также проверяет сертификат.": "Use http://IP:port/path or https://IP/path inside AllowedIPs. An HTTP response is required; HTTPS also verifies the certificate.",
+    "Не удалось загрузить WireGuard: нужен корректный UTF-8 .conf размером до 24 КиБ.": "Could not import WireGuard: use a valid UTF-8 .conf up to 24 KiB.",
+    "Полный туннель. Непокрытые адреса через прокси блокируются.": "Full tunnel. Proxy requests outside AllowedIPs are blocked.",
+    "Раздельный туннель: в TUN идут только AllowedIPs, остальной системный трафик идёт напрямую. Прокси блокирует непокрытые адреса.": "Split tunnel: TUN captures AllowedIPs only; other system traffic goes directly. Proxy requests outside AllowedIPs are blocked.",
+    "DNS профиля имеет приоритет над общими настройками.": "Profile DNS takes precedence over global settings.",
+    "Проверка": "Check",
+    "Время проверки указанного ресурса через WireGuard. Это не TCP-пинг до UDP-порта сервера.": "Check duration to the selected resource through WireGuard, not a TCP ping to the server UDP port.",
     "Режим системного подключения": "System connection mode",
     "Системный прокси": "System proxy",
     "Режим можно изменить после отключения": "Disconnect before changing the mode",
@@ -95,6 +157,36 @@ ENGLISH = {
     "SOCKS5 порт": "SOCKS5 port",
     "Порт локального HTTP сервера": "Local HTTP server port",
     "Порт локального SOCKS5 сервера": "Local SOCKS5 server port",
+    "Чтобы применить изменения, нажмите «Сохранить настройки».": "Select Save settings to apply these changes.",
+    "Общие настройки DNS": "Shared DNS settings",
+    "Укажите IP или адрес DNS через VPN, например https://dns.google/dns-query.": "Enter a DNS server IP or URL, such as https://dns.google/dns-query.",
+    "Укажите IP или адрес DNS для прямого подключения либо оставьте поле пустым.": "Enter a direct DNS server IP or URL, or leave this field blank.",
+    "Для начального DNS нужен IP, например 77.88.8.8 или https://1.1.1.1/dns-query.": "Use an IP for bootstrap DNS, such as 77.88.8.8 or https://1.1.1.1/dns-query.",
+    "Выберите приоритет IP.": "Select an IP preference.",
+    "Использовать начальный DNS": "Use bootstrap DNS",
+    "DNS из профиля WireGuard имеет приоритет.": "DNS in the WireGuard profile takes precedence.",
+    "DNS системного подключения": "System connection DNS",
+    "DNS окна №{0}": "Window #{0} DNS",
+    "Использовать общие настройки": "Use shared settings",
+    "Автоматически": "Automatic",
+    "Сначала IPv4": "Prefer IPv4",
+    "Сначала IPv6": "Prefer IPv6",
+    "Только IPv4": "IPv4 only",
+    "Только IPv6": "IPv6 only",
+    "DNS через VPN": "DNS over VPN",
+    "Для сайтов. Если адресов несколько, используется первый.": "For websites. If several addresses are listed, the first is used.",
+    "Прямой DNS": "Direct DNS",
+    "Находит адрес сервера VPN до подключения.": "Resolves the VPN server address before connecting.",
+    "Начальный DNS (Bootstrap)": "Bootstrap DNS",
+    "Находит адрес прямого DNS без VPN. Укажите IP или URL с IP.": "Resolves direct DNS outside the VPN. Enter an IP or IP-based URL.",
+    "Приоритет IP для прямого подключения": "IP preference for direct connections",
+    "Переподключиться сейчас, чтобы применить DNS?": "Reconnect now to apply DNS settings?",
+    "Переподключить активные подключения с общим DNS ({0})?": "Reconnect active connections using shared DNS ({0})?",
+    "Текущие соединения прервутся. Если выбрать «Нет», DNS изменится при следующем подключении.": "This will interrupt active connections. Choose No to apply DNS the next time you connect.",
+    "Настройки DNS…": "DNS settings…",
+    "Общий DNS через VPN": "Shared DNS over VPN",
+    "Расширенные…": "Advanced…",
+    "Для подключений без своих настроек DNS": "For connections without custom DNS settings",
     "Пользовательский DNS": "Custom DNS",
     "DNS-серверы через запятую": "Comma-separated DNS servers",
     "Останавливать старые сеансы": "Stop old sessions",
@@ -171,6 +263,9 @@ ENGLISH = {
     "Отключение…": "Disconnecting…",
     "Ошибка": "Error",
     "Ошибка окна": "Window error",
+    "Предупреждение окна": "Window warning",
+    "Время ожидания ответа истекло.\nПроверьте сервер и настройки DNS.": "The connection timed out.\nCheck the server and DNS settings.",
+    "Нет ответа через подключение. Проверьте сервер и DNS.\n{0}": "No response through this connection. Check the server and DNS settings.\n{0}",
     "Отменить подключение": "Cancel connection",
     "Страна не определена": "Unknown country",
     "Сессия: —": "Session: —",

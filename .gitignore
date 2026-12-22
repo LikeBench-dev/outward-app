@@ -36,3 +36,16 @@ outward_app.egg-info/
 
 bin/sing-box.exe
 
+# Local Android toolchain, dependency caches and developer secrets.
+/.tools/
+/.impeccable/review/
+/mobile/android/.gradle/
+/mobile/android/.kotlin/
+/mobile/android/local.properties
+/mobile/android/app/libs/*.aar
+/mobile/android/app/libs/*.aar.build.json
+/mobile/android/app/libs/*-sources.jar
+/mobile/android/*.jks
+/mobile/android/*.keystore
+/mobile/android/keystore.properties
+

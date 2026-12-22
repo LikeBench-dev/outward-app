@@ -10,8 +10,10 @@ import re
 import threading
 import time
 
+from outward_app.core.dns import DnsSettings
 from outward_app.core.connections import parse_connection, sanitize_connection_error
-from outward_app.core.network import probe_route, read_network, wait_for_route
+from outward_app.core.wireguard import WIREGUARD_SERVICE_REVISION
+from outward_app.core.network import probe_route, profile_probe, read_network, wait_for_route
 from outward_app.core.singbox import SingBoxManager, build_session_config, hidden_startupinfo, write_config
 from outward_app.core.vpn_pipe import PROTOCOL_VERSION, SERVICE_NAME, PipeServer
 from outward_app.core.traffic import TrafficCounter, TrafficLedger
@@ -25,11 +27,13 @@ def service_data() -> Path:
     return Path(os.environ.get("ProgramData", r"C:\ProgramData")) / "OutwardAppVPN"
 
 
-def tun_is_default() -> bool:
+def tun_is_default(target='1.1.1.1') -> bool:
     import subprocess
     # Prove an OS-selected route enters OUR adapter, rather than testing an auxiliary SOCKS listener.
+    import ipaddress
+    target = str(ipaddress.ip_address(target))
     result = subprocess.run(["powershell", "-NoProfile", "-NonInteractive", "-Command",
-        "if (@(Find-NetRoute -RemoteIPAddress '1.1.1.1' | Where-Object InterfaceAlias -eq 'OutwardVPN').Count -gt 0) { exit 0 }; exit 1"],
+        f"if (@(Find-NetRoute -RemoteIPAddress '{target}' | Where-Object InterfaceAlias -eq 'OutwardVPN').Count -gt 0) {{ exit 0 }}; exit 1"],
         capture_output=True, timeout=10, startupinfo=hidden_startupinfo(), creationflags=subprocess.CREATE_NO_WINDOW)
     return result.returncode == 0
 
@@ -53,6 +57,7 @@ class VpnBroker:
         self.traffic = TrafficLedger(directory / 'traffic.json')
         self.traffic_error = self.traffic.error
         self.last_traffic = 0
+        self.active_probe, self.route_target = self.probe, '1.1.1.1'
 
     def dispatch(self, payload: dict, pid: int) -> dict:
         try:
@@ -70,9 +75,23 @@ class VpnBroker:
                     if self.manager is not None:
                         raise ValueError("Сначала отключите предыдущее системное подключение")
                     link, dns = payload.get("link"), payload.get("dns", "")
-                    if not isinstance(link, str) or len(link) > 24576 or not isinstance(dns, str) or len(dns) > 1024:
+                    if isinstance(dns, dict):
+                        dns = DnsSettings.from_dict(dns)
+                    elif not isinstance(dns, str) or len(dns) > 1024:
+                        raise ValueError("Некорректные настройки DNS")
+                    if not isinstance(link, str) or len(link) > 24576:
                         raise ValueError("Некорректные параметры профиля")
                     parsed = parse_connection(link)
+                    target = payload.get('probe_url', '')
+                    if not isinstance(target, str):
+                        raise ValueError('Некорректный ресурс проверки')
+                    self.active_probe = profile_probe(parsed, target, self.probe)
+                    if parsed.protocol == 'wireguard':
+                        from urllib.parse import urlsplit
+                        from outward_app.core.wireguard import covers
+                        self.route_target = urlsplit(target).hostname if target else ('1.1.1.1' if covers(parsed.data, '1.1.1.1') else '2606:4700:4700::1111')
+                    else:
+                        self.route_target = '1.1.1.1'
                     if parsed.data.get("plugin") not in (None, "", "obfs-local", "v2ray-plugin"):
                         raise ValueError("Внешние плагины в системном VPN не разрешены")
                     self.lease, self.pid, self.last_heartbeat = lease, pid, time.monotonic()
@@ -108,7 +127,11 @@ class VpnBroker:
             return {"error": sanitize_connection_error(str(exc))}
 
     def snapshot(self):
-        return {"status": self.status, "message": self.message, "latency": self.latency, "retryable": self.retryable}
+        return {"status": self.status, "message": self.message, "latency": self.latency, "retryable": self.retryable,
+                'wireguard_contract': WIREGUARD_SERVICE_REVISION, 'advanced_dns': True}
+
+    def _route_ok(self):
+        return self.route_check(self.route_target) if self.route_check is tun_is_default else self.route_check()
 
     def _start(self, parsed, dns, cancel):
         with self.operation:
@@ -134,13 +157,13 @@ class VpnBroker:
                 while not cancel.is_set() and time.monotonic() < deadline:
                     if not manager.is_running():
                         raise OSError("Не удалось создать TUN. Проверьте журнал службы.")
-                    if self.route_check():
+                    if self._route_ok():
                         break
                     cancel.wait(0.5)
                 else:
                     raise OSError("Windows не направила системный трафик в адаптер OutwardVPN")
                 stage = "network"
-                latency = wait_for_route(self.probe, None, cancel, manager.is_running)
+                latency = wait_for_route(self.active_probe, None, cancel, manager.is_running)
                 with self.lock:
                     if cancel.is_set():
                         raise InterruptedError("Подключение отменено")
@@ -215,10 +238,10 @@ class VpnBroker:
                     structural = True
                     raise OSError('Сетевой процесс остановлен')
                 network = self.network_reader()
-                if network.signature != self.network or not self.route_check():
+                if network.signature != self.network or not self._route_ok():
                     structural = True
                     raise OSError("Сеть изменилась. Требуется переподключение системного VPN.")
-                latency = self.probe(None, self.cancel)
+                latency = self.active_probe(None, self.cancel)
                 with self.lock:
                     if self.status == 'connected' and not self.cancel.is_set():
                         self.latency = latency

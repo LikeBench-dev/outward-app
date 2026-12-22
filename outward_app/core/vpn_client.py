@@ -1,9 +1,13 @@
 from __future__ import annotations
 
+from dataclasses import asdict
 import time
 from uuid import uuid4
 
+from outward_app.core.dns import DnsSettings
+
 from outward_app.core.vpn_pipe import request, service_status
+from outward_app.core.wireguard import WIREGUARD_SERVICE_REVISION
 
 
 class VpnSetupError(RuntimeError):
@@ -19,7 +23,19 @@ class VpnClient:
 
     def connect(self, profile, dns, cancel):
         try:
-            request({"command": "start", "lease": self.lease, "link": profile.link, "dns": dns})
+            wireguard = profile.protocol == 'wireguard' or '[interface]' in profile.link.lower()
+            if wireguard or isinstance(dns, DnsSettings):
+                status = request({'command': 'status', 'lease': self.lease})
+            if isinstance(dns, DnsSettings):
+                if status.get('advanced_dns') is not True:
+                    raise VpnSetupError('Обновите службу системного VPN для расширенных настроек DNS')
+                dns = asdict(dns)
+            if wireguard:
+                revision = status.get('wireguard_contract')
+                if type(revision) is not int or revision < WIREGUARD_SERVICE_REVISION:
+                    raise VpnSetupError('Обновите службу системного VPN для поддержки WireGuard')
+            request({"command": "start", "lease": self.lease, "link": profile.link, "dns": dns,
+                     "probe_url": profile.probe_url})
         except OSError as exc:
             raise VpnSetupError(str(exc)) from exc
         self.started = True

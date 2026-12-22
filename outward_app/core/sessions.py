@@ -11,11 +11,15 @@ from itertools import chain
 from outward_app.core.connections import parse_connection, sanitize_connection_error
 from outward_app.core.browser import browser_port_owners
 from outward_app.core.models import AppSettings, ConnectionProfile, RuntimeState, SavedConnection
-from outward_app.core.network import NetworkCache, probe_route, read_network, tcp_latency, wait_for_route
+from outward_app.core.network import NetworkCache, probe_route, profile_probe, read_network, tcp_latency, wait_for_route
 from outward_app.core.singbox import SingBoxManager, build_session_config, find_sing_box, is_port_open, stop_managed_sing_box_processes, write_config
 from outward_app.paths import session_dir
 from outward_app.core.traffic import TrafficCounter, TrafficLedger, current_month
-from outward_app.core.system_proxy import SystemProxyLease, SystemProxyManager
+from outward_app.core.dns import DnsSettings
+from outward_app.core.system_proxy import ProxySettings, SystemProxyLease, SystemProxyManager
+
+FAILOVER_GRACE = 30
+FAILOVER_PAUSE = 60
 
 
 def _uses_tun(connection):
@@ -53,6 +57,19 @@ class _Entry:
     ping_pending: bool = False
     last_ping: float = 0
     traffic_pending: bool = False
+    probe: object = None
+    # Session-only choice. The saved primary never changes during recovery.
+    active_profile_id: str = ""
+    failover_at: float | None = None
+    remaining: list[str] = field(default_factory=list)
+    expected_proxy: ProxySettings | None = None
+
+    def clear_recovery(self):
+        self.failover_at = None
+        self.remaining.clear()
+        self.expected_proxy = None
+        self.failures = 0
+        self.retry_at = 0
 
 
 class PortAllocator:
@@ -199,13 +216,25 @@ class SessionController:
             return connection
 
     def configure(self, connection_id: str, **changes) -> None:
-        allowed = {"profile_id", "http_port", "socks_port", "fixed_ports", "launch_url", "auto_open_browser", "auto_connect", "system_mode"}
+        allowed = {"profile_id", "http_port", "socks_port", "fixed_ports", "launch_url", "auto_open_browser",
+                   "auto_connect", "system_mode", "dns_override", "failover_enabled", "fallback_profile_ids"}
         if not changes.keys() <= allowed:
             raise ValueError("Неизвестные параметры подключения")
         with self.lock:
             entry = self.entries[connection_id]
             if 'system_mode' in changes and entry.view.connection.kind != 'system':
                 raise ValueError('Режим доступен только для системного подключения')
+            if changes.keys() & {'failover_enabled', 'fallback_profile_ids'}:
+                if entry.view.connection.kind != 'system':
+                    raise ValueError('Резервные профили доступны только для системного подключения')
+                if entry.view.status not in {'offline', 'error', 'connected'}:
+                    raise ValueError("Дождитесь завершения операции")
+            if ('profile_id' in changes and 'fallback_profile_ids' not in changes
+                    and changes['profile_id'] in entry.view.connection.fallback_profile_ids):
+                changes['fallback_profile_ids'] = [key for key in entry.view.connection.fallback_profile_ids
+                                                   if key != changes['profile_id']]
+                if not changes['fallback_profile_ids']:
+                    changes['failover_enabled'] = False
             needs_restart = bool(changes.keys() & {"profile_id", "http_port", "socks_port", "fixed_ports", "system_mode"})
             if needs_restart and entry.view.status in {"preparing", "connecting", "stopping"}:
                 raise ValueError("Дождитесь завершения операции")
@@ -218,6 +247,10 @@ class SessionController:
             for key, value in changes.items():
                 setattr(candidate, key, value)
             candidate.__post_init__()
+            if 'fallback_profile_ids' in changes:
+                if any(key not in self.profiles for key in candidate.fallback_profile_ids):
+                    raise ValueError("Выберите существующие резервные профили")
+                changes['fallback_profile_ids'] = list(candidate.fallback_profile_ids)
             if needs_restart and candidate.kind == "window":
                 others = self.ports.owned_ports(connection_id)
                 if {candidate.http_port, candidate.socks_port} & others:
@@ -232,6 +265,10 @@ class SessionController:
                 raise
             if candidate.kind == "window" and needs_restart:
                 self.ports.remember(connection_id, (candidate.http_port, candidate.socks_port))
+            if changes.keys() & {'failover_enabled', 'fallback_profile_ids'}:
+                if entry.failover_at is not None and entry.view.status == 'connected':
+                    entry.view.message = ''
+                entry.clear_recovery()
             if 'system_mode' in changes:
                 # System proxy ports are automatic and reserved only while
                 # starting/running. Merely choosing the mode must not steal an
@@ -266,7 +303,8 @@ class SessionController:
             if entry.view.status not in {"offline", "error", "reconnecting"}:
                 return
             if not automatic:
-                entry.failures = 0
+                entry.clear_recovery()
+                entry.active_profile_id = ''
             if entry.manager is not None:
                 self.stop(connection_id, restart=True)
                 return
@@ -286,14 +324,20 @@ class SessionController:
     def _connect(self, entry: _Entry, generation: int, cancel, automatic: bool) -> None:
         with entry.operation:
             manager = None
+            stage = 'setup'
             try:
                 with self.lock:
                     if not self._current(entry, generation, cancel):
                         return
                     connection = deepcopy(entry.view.connection)
-                    profile = deepcopy(self.profiles.get(connection.profile_id))
+                    profile_id = entry.active_profile_id or connection.profile_id
+                    expected_proxy = entry.expected_proxy
+                    if entry.failover_at is not None and time.monotonic() >= entry.failover_at and entry.remaining:
+                        profile_id = entry.remaining.pop(0)
+                    profile = deepcopy(self.profiles.get(profile_id))
                     settings = deepcopy(self.settings)
                 if profile is None:
+                    stage = 'profile'
                     raise ValueError("Выберите существующий профиль подключения")
                 if settings.stop_existing_sing_box:
                     with self.legacy_lock:
@@ -302,10 +346,23 @@ class SessionController:
                             if errors:
                                 raise OSError("Не удалось остановить старый подтвержденный сеанс Outward")
                             self.legacy_cleaned = True
+                dns = connection.dns_override or settings.dns
+                # Existing TUN services already support a remote-only DNS list.
+                if dns == DnsSettings(remote=dns.remote) and (_uses_tun(connection) or dns.remote.lower() == 'local'):
+                    dns = dns.remote
+                else:
+                    try:
+                        dns.validate()
+                    except ValueError:
+                        raise ValueError('Проверьте настройки DNS') from None
+                stage = 'profile'
                 parsed = parse_connection(profile.link)
+                probe = profile_probe(parsed, profile.probe_url, self.probe)
                 if parsed.data.get("plugin") not in (None, "", "obfs-local", "v2ray-plugin"):
                     raise ValueError("Неизвестный плагин Shadowsocks")
+                stage = 'network'
                 network = self.network_reader()
+                stage = 'setup'
                 if cancel.is_set():
                     raise InterruptedError("Подключение отменено")
                 if connection.kind == 'system':
@@ -321,22 +378,27 @@ class SessionController:
                             raise InterruptedError("Подключение отменено")
                         entry.view.status, entry.view.message = "connecting", "Запускаем системное подключение…"
                         self._publish(entry)
-                    manager.connect(profile, settings.custom_dns, cancel)
+                    stage = 'network'
+                    manager.connect(profile, dns, cancel)
                     http, socks = 0, 0
                     latency = manager.latency
                 else:
                     self.ports.update_browsers(self.browser_reader())
                     http, socks = self.ports.acquire(connection)
                     directory = session_dir(connection.id)
+                    stage = 'profile'
                     config = build_session_config(parsed, http_port=http, socks_port=socks,
-                                                  custom_dns=settings.custom_dns, interface=network.interface)
+                                                  custom_dns=dns, interface=network.interface)
+                    stage = 'setup'
                     manager = self.manager_factory(directory / "config.json", directory / "sing-box.log")
                     manager.traffic = TrafficCounter(config)
                     if connection.kind == 'system':
                         manager = SystemProxyManager(manager, self.system_proxy_factory())
                     write_config(config, directory / "config.json")
                     executable = find_sing_box()
+                    stage = 'profile'
                     manager.check_config(executable)
+                    stage = 'setup'
                     with self.lock:
                         if not self._current(entry, generation, cancel):
                             raise InterruptedError("Подключение отменено")
@@ -348,19 +410,23 @@ class SessionController:
                         raise InterruptedError("Подключение отменено")
                     manager.start(executable)
                     manager.wait_for_ports([http, socks])
-                    latency = wait_for_route(self.probe, http, cancel, manager.is_running)
+                    stage = 'network'
+                    latency = wait_for_route(probe, http, cancel, manager.is_running)
                     if not manager.is_running():
                         raise OSError("Процесс прокси завершился до подтверждения подключения")
                     if connection.kind == 'system':
                         if cancel.is_set():
                             raise InterruptedError('Подключение отменено')
-                        manager.activate(http)
+                        stage = 'setup'
+                        manager.activate(http, expected=expected_proxy)
+                stage = 'save'
                 with self.lock:
                     if not self._current(entry, generation, cancel):
                         raise InterruptedError("Подключение отменено")
                     entry.manager = manager
                     entry.network = network.signature
                     entry.network_info = network
+                    entry.probe = probe
                     entry.view.runtime = RuntimeState(profile.id, profile.name, http, socks,
                         f"http://127.0.0.1:{http}" if http else "", f"socks5://127.0.0.1:{socks}" if socks else "",
                         parsed.server, parsed.port or 0, parsed.protocol, parsed.protocol_label,
@@ -368,15 +434,19 @@ class SessionController:
                     entry.view.status, entry.view.message = "connected", ""
                     entry.view.connected_at = time.monotonic()
                     entry.view.latency_kind = 'https' if parsed.protocol == 'wireguard' else 'tcp'
-                    entry.view.latency = latency if entry.view.latency_kind == 'https' else None
+                    if parsed.protocol == 'wireguard' and profile.probe_url:
+                        entry.view.latency_kind = 'probe'
+                    entry.view.latency = latency if entry.view.latency_kind != 'tcp' else None
                     entry.view.latency_pending = entry.view.latency_kind == 'tcp'
-                    entry.last_check, entry.failures = time.monotonic(), 0
+                    entry.last_check = time.monotonic()
                     if not _uses_tun(connection):
                         changed = (http, socks) != (connection.http_port, connection.socks_port)
                         entry.view.connection.http_port, entry.view.connection.socks_port = http, socks
                         if changed and connection.kind == 'window':
                             entry.view.message = "Выбраны свободные порты; используйте новые адреса этого окна."
                     self._save()
+                    entry.active_profile_id = profile.id
+                    entry.clear_recovery()
                     try:
                         self.store.mark_used(profile.id)
                     except OSError:
@@ -404,16 +474,52 @@ class SessionController:
                         entry.view.status = "error"
                         entry.view.message = sanitize_connection_error(str(exc)) + (" Не удалось освободить ресурсы: " + cleanup_error if cleanup_error else "")
                         entry.view.runtime = None
-                        # A lost network can recover; malformed profiles and denied privileges need user action.
-                        if automatic and isinstance(exc, OSError) and not cleanup_error and entry.failures < 5:
+                        # Skip a broken backup, but stop on local setup, cleanup or persistence errors.
+                        if automatic and not cleanup_error and entry.failover_at is not None:
+                            if (stage == 'network' and isinstance(exc, OSError)
+                                    or stage in {'profile', 'network'} and profile_id != entry.active_profile_id):
+                                self._retry_failover(entry)
+                        elif automatic and isinstance(exc, OSError) and not cleanup_error and entry.failures < 5:
                             entry.view.status = "reconnecting"
                             entry.failures += 1
                             entry.retry_at = time.monotonic() + min(60, 2 ** entry.failures)
                         self._publish(entry)
 
+    def _begin_failover(self, entry):
+        connection = entry.view.connection
+        if not connection.failover_enabled or entry.failover_at is not None:
+            return
+        entry.remaining = [key for key in connection.fallback_profile_ids
+                           if key not in (connection.profile_id, entry.active_profile_id) and key in self.profiles]
+        if entry.remaining or entry.active_profile_id in connection.fallback_profile_ids:
+            entry.failover_at = time.monotonic() + FAILOVER_GRACE
+            if isinstance(entry.manager, SystemProxyManager):
+                entry.expected_proxy = entry.manager.original
+
+    def _retry_failover(self, entry):
+        now = time.monotonic()
+        entry.view.status = 'reconnecting'
+        if now < entry.failover_at:
+            entry.failures += 1
+            entry.retry_at = min(entry.failover_at, now + 2 ** min(entry.failures, 4))
+            entry.view.message = 'Восстанавливаем связь с текущим профилем…'
+        elif entry.remaining:
+            entry.retry_at = now
+            entry.view.message = 'Пробуем следующий резервный профиль…'
+        else:
+            entry.retry_at = now + FAILOVER_PAUSE
+            connection = entry.view.connection
+            entry.remaining = [key for key in connection.fallback_profile_ids if key in self.profiles]
+            if entry.active_profile_id == connection.profile_id:
+                entry.remaining.insert(0, connection.profile_id)
+            entry.view.message = 'Нет связи. Повторим попытку через 60 секунд.'
+
     def stop(self, connection_id: str, *, restart=False, message='') -> None:
         with self.lock:
             entry = self.entries[connection_id]
+            if not restart:
+                entry.clear_recovery()
+                entry.active_profile_id = ''
             entry.cancel.set()
             entry.view.generation += 1
             generation = entry.view.generation
@@ -446,9 +552,10 @@ class SessionController:
                 entry.view.latency = None
                 entry.view.latency_pending = False
                 entry.ping_pending = False
-                self._publish(entry)
-        if restart and not error and not self.closed.is_set():
-            self.start(entry.view.connection.id, automatic=True)
+                if restart and not error and not self.closed.is_set():
+                    self.start(entry.view.connection.id, automatic=True)
+                else:
+                    self._publish(entry)
 
     def _monitor(self):
         while not self.closed.wait(1):
@@ -461,7 +568,8 @@ class SessionController:
                     if entry.view.status == "reconnecting" and entry.manager is None and time.monotonic() >= entry.retry_at:
                         self.start(entry.view.connection.id, automatic=True)
                     elif entry.view.status == "connected" and not entry.health_pending:
-                        if time.monotonic() - entry.last_check >= 20:
+                        now = time.monotonic()
+                        if now - entry.last_check >= 20 or (entry.failover_at is not None and now >= entry.failover_at):
                             entry.health_pending = True
                             self.pool.submit(self._check, entry, entry.view.generation)
                     if entry.view.status == 'connected' and time.monotonic() - entry.last_ping >= 5:
@@ -547,22 +655,32 @@ class SessionController:
                         return
                     manager, runtime = entry.manager, entry.view.runtime
                 if isinstance(manager, SystemProxyManager) and not manager.lease.is_owned():
-                    self.stop(entry.view.connection.id,
-                              message='Настройки прокси Windows изменены. Системное подключение остановлено.')
+                    with self.lock:
+                        if entry.view.generation == generation:
+                            self.stop(entry.view.connection.id,
+                                      message='Настройки прокси Windows изменены. Системное подключение остановлено.')
                     return
                 network = self.network_reader()
                 if network.signature != entry.network:
-                    self.stop(entry.view.connection.id, restart=True)
+                    with self.lock:
+                        if entry.view.generation == generation:
+                            self._begin_failover(entry)
+                            self.stop(entry.view.connection.id, restart=True)
                     return
                 if not manager.is_running():
                     raise OSError("Сетевой процесс остановлен")
-                latency = self.probe(runtime.http_port, entry.cancel) if runtime.http_port else manager.heartbeat()
+                latency = (entry.probe or self.probe)(runtime.http_port, entry.cancel) if runtime.http_port else manager.heartbeat()
+                # The TUN service clears latency on the first failed route probe,
+                # while keeping the tunnel alive for a second check.
+                if _uses_tun(entry.view.connection) and entry.view.connection.failover_enabled and latency is None:
+                    raise OSError('Контрольная проверка не ответила. Повторяем проверку.')
                 with self.lock:
                     if entry.view.generation == generation:
                         if entry.failures:
                             entry.view.message = ''
-                        entry.last_check, entry.failures = time.monotonic(), 0
-                        if entry.view.latency_kind == 'https':
+                        entry.last_check = time.monotonic()
+                        entry.clear_recovery()
+                        if entry.view.latency_kind != 'tcp':
                             entry.view.latency = latency
                         self._publish(entry)
         except Exception as exc:
@@ -572,7 +690,11 @@ class SessionController:
                 entry.failures += 1
                 entry.view.message = sanitize_connection_error(str(exc))
                 entry.last_check = time.monotonic()
-                if entry.failures >= 2 or (entry.manager and not entry.manager.is_running()):
+                self._begin_failover(entry)
+                if entry.failover_at is not None and entry.last_check < entry.failover_at and entry.manager.is_running():
+                    entry.view.message = 'Восстанавливаем связь с текущим профилем…'
+                    self._publish(entry)
+                elif entry.failures >= 2 or (entry.manager and not entry.manager.is_running()):
                     self.stop(entry.view.connection.id, restart=True)
                 else:
                     self._publish(entry)

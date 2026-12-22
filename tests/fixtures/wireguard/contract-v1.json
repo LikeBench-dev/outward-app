@@ -1,0 +1,62 @@
+{
+  "contract_version": 1,
+  "note": "Synthetic credentials only. mobile_v1 is the initial full-tunnel, single-peer subset.",
+  "cases": [
+    {
+      "id": "dual-stack",
+      "source": "[Interface]\nPrivateKey = AQIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyA=\nAddress = 10.24.0.2/32, fd24::2/128\nDNS = 1.1.1.1\nMTU = 1408\n[Peer]\nPublicKey = AgMEBQYHCAkKCwwNDg8QERITFBUWFxgZGhscHR4fICE=\nPresharedKey = AwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8gISI=\nEndpoint = wg.example.net:51820\nAllowedIPs = 0.0.0.0/0, ::/0\nPersistentKeepalive = 25\n",
+      "peers": 1,
+      "full_tunnel": true,
+      "mobile_v1": true
+    },
+    {
+      "id": "ipv4",
+      "source": "[Interface]\nPrivateKey = AQIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyA=\nAddress = 10.24.0.2/32\nDNS = 1.1.1.1\nMTU = 1408\n[Peer]\nPublicKey = AgMEBQYHCAkKCwwNDg8QERITFBUWFxgZGhscHR4fICE=\nPresharedKey = AwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8gISI=\nEndpoint = wg.example.net:51820\nAllowedIPs = 0.0.0.0/0\nPersistentKeepalive = 25\n",
+      "peers": 1,
+      "full_tunnel": true,
+      "mobile_v1": true
+    },
+    {
+      "id": "private-network",
+      "source": "[Interface]\nPrivateKey = AQIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyA=\nAddress = 10.24.0.2/32, fd24::2/128\nDNS = 10.24.0.1\nMTU = 1408\n[Peer]\nPublicKey = AgMEBQYHCAkKCwwNDg8QERITFBUWFxgZGhscHR4fICE=\nPresharedKey = AwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8gISI=\nEndpoint = wg.example.net:51820\nAllowedIPs = 10.24.0.0/16\nPersistentKeepalive = 25\n",
+      "peers": 1,
+      "full_tunnel": false,
+      "mobile_v1": false,
+      "probe_url": "http://10.24.0.1:8080/health"
+    },
+    {
+      "id": "multiple-peers",
+      "source": "[Interface]\nPrivateKey = AQIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyA=\nAddress = 10.24.0.2/32, fd24::2/128\nDNS = 1.1.1.1\nMTU = 1408\n[Peer]\nPublicKey = AgMEBQYHCAkKCwwNDg8QERITFBUWFxgZGhscHR4fICE=\nPresharedKey = AwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8gISI=\nEndpoint = wg.example.net:51820\nAllowedIPs = 0.0.0.0/0, ::/0\nPersistentKeepalive = 25\n[Peer]\nPublicKey = BAUGBwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyAhIiM=\nEndpoint = [2001:db8::1]:51821\nAllowedIPs = 10.50.0.0/16\n",
+      "peers": 2,
+      "full_tunnel": true,
+      "mobile_v1": false
+    },
+    {
+      "id": "invalid-key",
+      "source": "[Interface]\nPrivateKey = bad-private-key\nAddress = 10.24.0.2/32, fd24::2/128\nDNS = 1.1.1.1\nMTU = 1408\n[Peer]\nPublicKey = AgMEBQYHCAkKCwwNDg8QERITFBUWFxgZGhscHR4fICE=\nPresharedKey = AwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8gISI=\nEndpoint = wg.example.net:51820\nAllowedIPs = 0.0.0.0/0, ::/0\nPersistentKeepalive = 25\n",
+      "error": "INVALID_KEY"
+    },
+    {
+      "id": "commands-rejected",
+      "source": "[Interface]\nPrivateKey = AQIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyA=\nAddress = 10.24.0.2/32, fd24::2/128\nDNS = 1.1.1.1\nMTU = 1408\nPostUp = do-not-execute\n[Peer]\nPublicKey = AgMEBQYHCAkKCwwNDg8QERITFBUWFxgZGhscHR4fICE=\nPresharedKey = AwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8gISI=\nEndpoint = wg.example.net:51820\nAllowedIPs = 0.0.0.0/0, ::/0\nPersistentKeepalive = 25\n",
+      "error": "UNSUPPORTED_FIELD"
+    },
+    {
+      "id": "missing-allowed-ips",
+      "source": "[Interface]\nPrivateKey = AQIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyA=\nAddress = 10.24.0.2/32, fd24::2/128\nDNS = 1.1.1.1\nMTU = 1408\n[Peer]\nPublicKey = AgMEBQYHCAkKCwwNDg8QERITFBUWFxgZGhscHR4fICE=\nPresharedKey = AwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8gISI=\nEndpoint = wg.example.net:51820\nPersistentKeepalive = 25\n",
+      "error": "INVALID_ADDRESS"
+    },
+    {
+      "id": "invalid-port",
+      "source": "[Interface]\nPrivateKey = AQIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyA=\nAddress = 10.24.0.2/32, fd24::2/128\nDNS = 1.1.1.1\nMTU = 1408\n[Peer]\nPublicKey = AgMEBQYHCAkKCwwNDg8QERITFBUWFxgZGhscHR4fICE=\nPresharedKey = AwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8gISI=\nEndpoint = wg.example.net:65536\nAllowedIPs = 0.0.0.0/0, ::/0\nPersistentKeepalive = 25\n",
+      "error": "INVALID_ENDPOINT"
+    },
+    {
+      "id": "ipv4-interface-dual-allowed",
+      "source": "[Interface]\nPrivateKey = AQIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyA=\nAddress = 10.24.0.2/32\nDNS = 1.1.1.1\nMTU = 1408\n[Peer]\nPublicKey = AgMEBQYHCAkKCwwNDg8QERITFBUWFxgZGhscHR4fICE=\nPresharedKey = AwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8gISI=\nEndpoint = wg.example.net:51820\nAllowedIPs = 0.0.0.0/0, ::/0\nPersistentKeepalive = 25\n",
+      "peers": 1,
+      "full_tunnel": true,
+      "mobile_v1": true
+    }
+  ]
+}

@@ -246,7 +246,7 @@ class FakeLease:
         self.acquire_hook = lambda: None
         self.releases = 0
 
-    def acquire(self, port):
+    def acquire(self, port, *, expected=None):
         self.port = port
         self.active = True
         self.acquire_hook()
@@ -277,6 +277,51 @@ class SystemProxySessionTests(unittest.TestCase):
         self.controller.start('system')
         fixtures.wait_for(lambda: self.entry.view.status in {'connected', 'error'})
         self.assertEqual(self.entry.view.status, 'connected', self.entry.view.message)
+
+    def test_proxy_switches_only_after_grace_and_verifies_before_activation(self):
+        backup = fixtures.ConnectionProfile.create('Backup', fixtures.LINK)
+        self.controller.profiles[backup.id] = backup
+        self.controller.configure('system', failover_enabled=True, fallback_profile_ids=[backup.id])
+        self.start()
+        original = self.entry.manager
+        self.entry.probe = Mock(side_effect=OSError('unreachable'))
+        self.controller._check(self.entry, self.entry.view.generation)
+        self.assertIs(self.entry.manager, original)
+        self.assertTrue(self.lease.active)
+        self.entry.failover_at = 0
+        self.controller.probe = Mock(return_value=17)
+        self.lease.acquire_hook = lambda: self.controller.probe.assert_called_once()
+        self.controller._check(self.entry, self.entry.view.generation)
+        fixtures.wait_for(lambda: self.entry.view.status == 'connected')
+        self.assertEqual(self.entry.view.runtime.profile_id, backup.id)
+        self.assertEqual(self.entry.view.connection.profile_id, self.profile.id)
+        self.assertTrue(self.lease.active)
+        self.assertEqual(self.lease.releases, 1)
+
+    def test_failover_does_not_replace_external_proxy_during_recovery(self):
+        backend = SettingsBackend()
+        path = self.controller.proxy_journal
+        self.controller.system_proxy_factory = lambda: SystemProxyLease(
+            path, backend, watchdog=False, identity_reader=lambda pid: 123)
+        backup = fixtures.ConnectionProfile.create('Backup', fixtures.LINK)
+        self.controller.profiles[backup.id] = backup
+        self.controller.configure('system', failover_enabled=True, fallback_profile_ids=[backup.id])
+        self.start()
+        self.entry.probe = Mock(side_effect=OSError('unreachable'))
+        self.controller._check(self.entry, self.entry.view.generation)
+        external = ProxySettings(9, '', '', 'https://example.net/proxy.pac')
+
+        def changed_before_activation(port, cancel):
+            backend.current = external
+            return 25
+
+        self.controller.probe = changed_before_activation
+        self.entry.failover_at = 0
+        self.controller._check(self.entry, self.entry.view.generation)
+        fixtures.wait_for(lambda: self.entry.view.status == 'error')
+        self.assertIn('изменены', self.entry.view.message)
+        self.assertEqual(backend.current, external)
+        self.assertFalse(path.exists())
 
     def test_proxy_and_window_have_independent_processes_ports_and_stop(self):
         window = self.controller.collection.windows[0]

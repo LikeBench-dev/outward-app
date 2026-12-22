@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from outward_app.ui.i18n import tr, traffic_text
+from outward_app.ui.i18n import tr, traffic_text, window_message
 
 from html import escape
 import time
@@ -27,15 +27,22 @@ class ErrorIndicator(QWidget):
     """Small vector warning with the full error in a native hover tooltip."""
     def __init__(self, parent=None):
         super().__init__(parent)
-        self.setFixedSize(18, 22)
+        self.setFixedSize(20, 20)
         self.setFocusPolicy(Qt.FocusPolicy.TabFocus)
-        self.setAccessibleName(tr('Ошибка окна'))
+        self.is_error = False
         self.hide()
 
-    def set_error(self, text):
+    def set_message(self, text, is_error):
+        if self.accessibleDescription() == text and self.is_error == is_error:
+            return
+        if self.toolTip() and QToolTip.text() == self.toolTip():
+            QToolTip.hideText()
+        self.is_error = is_error
+        self.setAccessibleName(tr('Ошибка окна') if is_error else tr('Предупреждение окна'))
         self.setToolTip('<qt>' + escape(text).replace('\n', '<br>') + '</qt>' if text else '')
         self.setAccessibleDescription(text)
         self.setVisible(bool(text))
+        self.update()
 
     def focusInEvent(self, event):
         super().focusInEvent(event)
@@ -56,18 +63,17 @@ class ErrorIndicator(QWidget):
         painter = QPainter(self)
         painter.setRenderHint(QPainter.RenderHint.Antialiasing)
         triangle = QPainterPath()
-        triangle.moveTo(9, 3)
-        triangle.lineTo(17, 17)
+        triangle.moveTo(10, 2)
+        triangle.lineTo(19, 17)
         triangle.lineTo(1, 17)
         triangle.closeSubpath()
-        color = theme_color('error')
-        painter.setPen(QPen(color, 1.5, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap,
+        painter.setPen(QPen(theme_color('panel'), 2, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap,
                             Qt.PenJoinStyle.RoundJoin))
-        painter.setBrush(color)
+        painter.setBrush(theme_color('error' if self.is_error else 'warning'))
         painter.drawPath(triangle)
         painter.setPen(QPen(theme_color('panel'), 1.8, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
-        painter.drawLine(QPointF(9, 8), QPointF(9, 11.5))
-        painter.drawPoint(QPointF(9, 14.5))
+        painter.drawLine(QPointF(10, 8), QPointF(10, 11))
+        painter.drawPoint(QPointF(10, 14))
         if self.hasFocus():
             painter.setBrush(Qt.BrushStyle.NoBrush)
             painter.setPen(QPen(theme_color('focus'), 1, Qt.PenStyle.DotLine))
@@ -229,11 +235,11 @@ class ConnectionCard(QFrame):
         header = QGridLayout()
         header.setContentsMargins(0, 0, 0, 0)
         header.setHorizontalSpacing(10)
-        header.setVerticalSpacing(4)
         logo = ConnectionFlag(compact=self.system)
         self.logo = logo
         if not self.system:
-            header.addWidget(logo, 0, 0, 2, 1)
+            header.addWidget(logo, 0, 0)
+            self.error_indicator = ErrorIndicator(logo)
         title_row = QHBoxLayout()
         title_row.setSpacing(7 if self.system else 4)
         self.dot = QLabel("●")
@@ -244,11 +250,7 @@ class ConnectionCard(QFrame):
         self.title.setTextFormat(Qt.TextFormat.PlainText)
         title_row.addWidget(self.dot)
         self.dot.hide()
-        title_row.addWidget(self.title, 1 if self.system else 0)
-        self.error_indicator = ErrorIndicator(self)
-        if not self.system:
-            title_row.addWidget(self.error_indicator)
-            title_row.addStretch(1)
+        title_row.addWidget(self.title, 1)
         self.status = QLabel(self)
         self.status.setObjectName("connectionState")
         self.status.hide()
@@ -265,7 +267,7 @@ class ConnectionCard(QFrame):
         buttons.setSpacing(4)
         for button in (self.menu_button, self.action_button):
             buttons.addWidget(button)
-        header.addLayout(buttons, 0, 2, 1 if self.system else 2, 1)
+        header.addLayout(buttons, 0, 2)
         self.profile_button = ProfileButton()
         self.profile_button.setObjectName("connectionProfile")
         self.profile_button.setMinimumWidth(0)
@@ -309,6 +311,7 @@ class ConnectionCard(QFrame):
                 label.setObjectName('connectionMetadata')
                 metadata.addWidget(label, 0, column)
                 if value is None:
+                    self.profile_caption = label
                     metadata.addLayout(profile_row, 1, column)
                 else:
                     value.setObjectName('systemMetricValue')
@@ -317,14 +320,13 @@ class ConnectionCard(QFrame):
                     self.ping_caption = label
                 metadata.setColumnStretch(column, 2 if column == 0 else 1)
             outer.addLayout(metadata)
-        self.message = QLabel()
+        self.message = QLabel(self)
         self.message.setObjectName("connectionMessage")
         self.message.setWordWrap(True)
         self.message.setTextFormat(Qt.TextFormat.PlainText)
         self.message.hide()
         if not self.system:
             outer.addWidget(self.profile_button)
-            outer.addWidget(self.message)
             port_row = QGridLayout()
             port_row.setHorizontalSpacing(8)
             port_row.setVerticalSpacing(8)
@@ -428,10 +430,12 @@ class ConnectionCard(QFrame):
         if key != self._render_key:
             self._local_message = ''
         self._render_key = key
-        profile = self.profiles.get(connection.profile_id)
+        profile = self.profiles.get(view.runtime.profile_id if view.runtime else connection.profile_id)
         profile_name = view.runtime.profile_name if view.runtime else (profile.name if profile else tr('Выбрать профиль'))
         self.profile_button.set_profile_text(profile_name if self.system else tr('Профиль: ') + profile_name)
         if self.system:
+            backup = view.runtime and view.runtime.profile_id != connection.profile_id
+            self.profile_caption.setText(tr('Резервный профиль') if backup else tr('Профиль'))
             self.profile_button.ensurePolished()
             self.profile_button.setMaximumWidth(self.profile_button.fontMetrics().horizontalAdvance(profile_name) + 4)
         self.profile_button.setToolTip(profile_name)
@@ -457,20 +461,25 @@ class ConnectionCard(QFrame):
         if self.system:
             self.mode_selector.set_mode(connection.system_mode)
             self.mode_selector.setEnabled(state in {'offline', 'error'})
-        message = tr(self._local_message or (view.message if self.system or state in {'error', 'connected', 'reconnecting'} else ''))
+        message = self._local_message or view.message
         is_error = state == 'error' or bool(self._local_message)
-        self.error_indicator.set_error((message or tr('Ошибка подключения')) if not self.system and is_error else '')
-        inline_message = message if self.system or not is_error else ''
-        self.message.setText(inline_message)
-        self.message.setVisible(bool(inline_message))
-        self.message.setProperty("error", is_error)
-        self.message.style().unpolish(self.message)
-        self.message.style().polish(self.message)
+        if self.system:
+            self.message.setText(tr(message))
+            self.message.setVisible(bool(message))
+            self.message.setProperty("error", is_error)
+            self.message.style().unpolish(self.message)
+            self.message.style().polish(self.message)
+        else:
+            if not is_error and state not in {'connected', 'reconnecting'}:
+                message = ''
+            if is_error and not message:
+                message = 'Ошибка подключения'
+            self.error_indicator.set_message(window_message(message), is_error)
         self.traffic.setText(traffic_text(view.traffic_bytes) if self.system else
                              tr('Трафик: <span style="font-weight:600">{0}</span>', traffic_text(view.traffic_bytes)))
         self.traffic.setToolTip(tr('Входящий и исходящий трафик за текущий календарный месяц (') + view.traffic_month + tr(').\nУчёт ведётся с момента обновления приложения. ') + tr(view.traffic_error))
         self.traffic.setAccessibleName(tr('Трафик за текущий месяц: ') + traffic_text(view.traffic_bytes))
-        metric = 'HTTPS' if view.latency_kind == 'https' else 'Ping'
+        metric = tr('Проверка') if view.latency_kind == 'probe' else 'HTTPS' if view.latency_kind == 'https' else 'Ping'
         if state != 'connected':
             value = '—'
         elif view.latency_pending:
@@ -480,10 +489,12 @@ class ConnectionCard(QFrame):
         self.ping_label.setText(value if self.system else f'{metric}: {value}')
         self.ping_label.setAccessibleName(f'{metric}: {value}')
         if self.system:
-            self.ping_caption.setText('HTTPS' if view.latency_kind == 'https' else tr('Задержка'))
+            self.ping_caption.setText(tr('Проверка') if view.latency_kind == 'probe' else 'HTTPS' if view.latency_kind == 'https' else tr('Задержка'))
         self.ping_label.setToolTip(tr('Время полного HTTPS-запроса через подключение. Для UDP-сервера WireGuard TCP-пинг неприменим.')
                                   if view.latency_kind == 'https' else
                                   tr('TCP-пинг до сервера профиля через внешний интерфейс, без DNS, TLS и HTTP. Измеряется после подключения и каждые 5 секунд; отсутствие ответа не отключает VPN.'))
+        if view.latency_kind == 'probe':
+            self.ping_label.setToolTip(tr('Время проверки указанного ресурса через WireGuard. Это не TCP-пинг до UDP-порта сервера.'))
         if self.system:
             protocol = view.runtime.protocol_label if view.runtime else protocol_label_for_link(profile.link) if profile else '—'
             self.protocol.setTextFormat(Qt.TextFormat.PlainText)

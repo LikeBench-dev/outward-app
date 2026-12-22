@@ -1,4 +1,5 @@
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import ExitStack
 from copy import deepcopy
 import json
 import os
@@ -10,6 +11,7 @@ import time
 import unittest
 from unittest.mock import Mock, patch
 
+from outward_app.core.dns import DnsSettings
 from outward_app.core.browser import open_url_with_proxy
 from outward_app.core.connections import parse_connection
 from outward_app.core.models import AppSettings, ConnectionCollection, ConnectionProfile, SavedConnection
@@ -161,6 +163,34 @@ class SessionTests(unittest.TestCase):
         self.addCleanup(controller.close)
         return controller, profile
 
+    def test_per_connection_dns_and_shared_settings_survive_reload(self):
+        with tempfile.TemporaryDirectory() as directory, patch('outward_app.core.sessions.find_sing_box', return_value='test.exe'), \
+                patch('outward_app.core.sessions.session_dir', side_effect=lambda cid: Path(directory) / cid):
+            controller, profile = self.controller(Path(directory))
+            controller.settings.custom_dns = '9.9.9.9'
+            controller.settings.direct_dns = 'https://shared.invalid/dns-query'
+            controller.store.save_settings(controller.settings)
+            self.assertEqual(controller.store.load_settings().dns, controller.settings.dns)
+            first, second = controller.collection.windows[0], controller.add_window(profile.id)
+            options = DnsSettings('https://dns.google/dns-query', 'https://direct.invalid/dns-query',
+                                  '77.88.8.8', 'prefer_ipv6')
+            controller.configure(first.id, dns_override=options)
+            controller.configure('system', dns_override=DnsSettings('8.8.4.4'))
+            saved = controller.store.load_connections(controller.settings, profile.id)
+            self.assertEqual(saved.system.dns_override.remote, '8.8.4.4')
+            self.assertEqual(saved.windows[0].dns_override, options)
+            self.assertIsNone(saved.windows[1].dns_override)
+            for item in (first, second):
+                controller.start(item.id)
+            wait_for(lambda: all(controller.entries[w.id].view.status == 'connected' for w in (first, second)))
+            configs = [json.loads(controller.entries[w.id].manager.config.read_text(encoding='utf-8'))
+                       for w in (first, second)]
+            self.assertEqual([c['dns']['servers'][0]['server'] for c in configs], ['dns.google', '9.9.9.9'])
+            self.assertEqual(configs[0]['outbounds'][0]['domain_resolver']['strategy'], 'prefer_ipv6')
+            controller.configure(first.id, dns_override=None)
+            self.assertIsNone(controller.store.load_connections(controller.settings, profile.id).windows[0].dns_override)
+            controller.close()
+
     def test_independent_processes_ports_configs_and_stop(self):
         with tempfile.TemporaryDirectory() as directory, patch('outward_app.core.sessions.find_sing_box', return_value='test.exe'), \
                 patch('outward_app.core.sessions.session_dir', side_effect=lambda cid: Path(directory) / cid):
@@ -270,6 +300,27 @@ class SessionTests(unittest.TestCase):
             self.assertEqual(controller.entries['system'].view.latency_kind, 'https')
             controller.latency_reader.assert_not_called()
             controller.close()
+
+    def test_wireguard_private_health_uses_the_running_profile_snapshot(self):
+        from test_wireguard import config
+        with tempfile.TemporaryDirectory() as directory, patch('outward_app.core.sessions.find_sing_box', return_value='test.exe'), \
+                patch('outward_app.core.sessions.session_dir', side_effect=lambda cid: Path(directory) / cid), \
+                patch('outward_app.core.network.probe_route', return_value=41) as private_probe, \
+                ExitStack() as cleanup:
+            default_probe = Mock(side_effect=AssertionError('Must not probe the public internet'))
+            controller, profile = self.controller(Path(directory), default_probe)
+            cleanup.callback(controller.close)
+            controller.profiles[profile.id].link = config('10.24.0.0/16', '10.24.0.1')
+            controller.profiles[profile.id].probe_url = 'http://10.24.0.1:8080/health'
+            cid = controller.collection.windows[0].id
+            controller.start(cid)
+            wait_for(lambda: controller.entries[cid].view.status == 'connected')
+            entry = controller.entries[cid]
+            self.assertEqual(entry.view.latency_kind, 'probe')
+            controller.profiles[profile.id].probe_url = 'http://10.24.0.2:8080/changed'
+            controller._check(entry, entry.view.generation)
+            self.assertEqual(private_probe.call_args.kwargs['targets'], ('http://10.24.0.1:8080/health',))
+            default_probe.assert_not_called()
 
     def test_cancelled_ping_does_not_publish_a_late_value(self):
         entered, release = threading.Event(), threading.Event()

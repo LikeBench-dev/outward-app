@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import base64
-import configparser
 import re
 from dataclasses import dataclass, field
 from typing import Any
@@ -16,7 +15,7 @@ class ParsedConnection:
     server: str
     port: int | None
     remark: str = ""
-    data: dict[str, Any] = field(default_factory=dict)
+    data: dict[str, Any] = field(default_factory=dict, repr=False)
 
     @property
     def protocol_label(self) -> str:
@@ -150,58 +149,9 @@ def parse_shadowsocks_link(link: str) -> ParsedConnection:
 
 
 def parse_wireguard_config(text: str) -> ParsedConnection:
-    parser = configparser.ConfigParser(strict=False)
-    parser.optionxform = str  # type: ignore[method-assign]
-    try:
-        parser.read_string(text.strip())
-    except configparser.Error as exc:
-        raise ValueError(f"Invalid WireGuard config: {exc}") from exc
-
-    if not parser.has_section("Interface") or not parser.has_section("Peer"):
-        raise ValueError("WireGuard config must include [Interface] and [Peer]")
-
-    interface = parser["Interface"]
-    peer = parser["Peer"]
-    private_key = interface.get("PrivateKey", "").strip()
-    address = _split_csv(interface.get("Address", ""))
-    public_key = peer.get("PublicKey", "").strip()
-    endpoint = peer.get("Endpoint", "").strip()
-    allowed_ips = _split_csv(peer.get("AllowedIPs", "0.0.0.0/0"))
-
-    if not private_key:
-        raise ValueError("WireGuard PrivateKey is missing")
-    if not address:
-        raise ValueError("WireGuard Address is missing")
-    if not public_key:
-        raise ValueError("WireGuard peer PublicKey is missing")
-
-    server, port = _parse_host_port(endpoint)
-    data: dict[str, Any] = {
-        "address": address,
-        "private_key": private_key,
-        "peers": [
-            {
-                "address": server,
-                "port": port,
-                "public_key": public_key,
-                "allowed_ips": allowed_ips,
-            }
-        ],
-    }
-
-    dns = _split_csv(interface.get("DNS", ""))
-    if dns:
-        data["dns"] = dns
-    mtu = interface.get("MTU", "").strip()
-    if mtu:
-        data["mtu"] = int(mtu)
-    preshared_key = peer.get("PresharedKey", "").strip()
-    if preshared_key:
-        data["peers"][0]["pre_shared_key"] = preshared_key
-    keepalive = peer.get("PersistentKeepalive", "").strip()
-    if keepalive:
-        data["peers"][0]["persistent_keepalive_interval"] = int(keepalive)
-
+    from outward_app.core.wireguard import parse_config
+    data = parse_config(text)
+    server, port = data['peers'][0]['address'], data['peers'][0]['port']
     return ParsedConnection(
         protocol="wireguard",
         server=server,

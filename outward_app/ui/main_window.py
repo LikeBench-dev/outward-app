@@ -1,4 +1,5 @@
 from __future__ import annotations
+from dataclasses import replace
 from pathlib import Path
 import re
 import subprocess
@@ -20,6 +21,7 @@ from outward_app.core.storage import JsonStore
 from outward_app.core.updater import UpdateCheckResult, UpdateManager, UpdateRelease
 from outward_app.paths import asset_path
 from outward_app.ui.dialogs import LaunchSitesDialog, ProfileDialog
+from outward_app.ui.dns_dialog import DnsDialog, dns_error
 from outward_app.ui.country_flags import CountryFlagBadge
 from outward_app.ui.widgets import CurrentPageStack, ElidedLabel, MenuButton, SelectCombo, StatusCaption, ThemeSelector
 from outward_app.ui.themes import theme_color, theme_colors, theme_manager
@@ -474,7 +476,8 @@ class MainWindow(ConnectionsUi, ChromeMainWindow):
         for view in views:
             profile = self.controller.profiles.get(view.connection.profile_id)
             name = tr('Системное подключение') if view.connection.kind == 'system' else tr('Окно №{0}', view.connection.number)
-            self.log_connection_combo.addItem(name + (f' — {profile.name}' if profile else ''), userData=view.connection.id)
+            profile_name = view.runtime.profile_name if view.runtime else profile.name if profile else ''
+            self.log_connection_combo.addItem(name + (f' — {profile_name}' if profile_name else ''), userData=view.connection.id)
         index = self.log_connection_combo.findData(self._log_connection)
         self.log_connection_combo.setCurrentIndex(max(index, 0))
         self._log_connection = str(self.log_connection_combo.currentData())
@@ -659,8 +662,17 @@ class MainWindow(ConnectionsUi, ChromeMainWindow):
         proxy_layout.addLayout(self._field_caption('SOCKS5 Port', tr('Порт локального SOCKS5 сервера')), 1, 1)
         proxy_layout.addWidget(self.http_port_spin, 2, 0)
         proxy_layout.addWidget(self.socks_port_spin, 2, 1)
-        proxy_layout.addLayout(self._field_caption(tr('Пользовательский DNS'), tr('DNS-серверы через запятую')), 3, 0, 1, 2)
-        proxy_layout.addWidget(self.dns_edit, 4, 0, 1, 2)
+        proxy_layout.addLayout(self._field_caption(tr('Общий DNS через VPN'), tr('Для подключений без своих настроек DNS')), 3, 0, 1, 2)
+        dns_row = QHBoxLayout()
+        dns_row.setSpacing(8)
+        self.dns_edit.setAccessibleName(tr('Общий DNS через VPN'))
+        dns_row.addWidget(self.dns_edit, 1)
+        advanced = QPushButton(tr('Расширенные…'))
+        advanced.setAccessibleName(tr('Общие настройки DNS'))
+        advanced.setObjectName('outlineButton')
+        advanced.clicked.connect(self.edit_shared_dns)
+        dns_row.addWidget(advanced)
+        proxy_layout.addLayout(dns_row, 4, 0, 1, 2)
         self._add_setting_row(proxy_layout, 5, tr('Останавливать старые сеансы'), tr('Закрывать только сеансы, запущенные Outward App'), self.stop_existing_check)
         proxy_layout.setRowStretch(6, 1)
         cards.addWidget(proxy, 1)
@@ -795,11 +807,18 @@ class MainWindow(ConnectionsUi, ChromeMainWindow):
         self.auto_update_check.setChecked(self.settings.auto_update_app)
         language_index = self.language_combo.findData(self.settings.language)
         self.language_combo.setCurrentIndex(max(language_index, 0))
+        self._dns_draft = self.settings.dns
         self.dns_edit.setText(self.settings.custom_dns)
         self.http_port_spin.setToolTip(tr('Порты первоначального окна; новые окна имеют собственные параметры'))
         self.socks_port_spin.setToolTip(self.http_port_spin.toolTip())
         self.auto_open_check.setToolTip(tr('Значение по умолчанию для новых окон; в каждой карточке свой переключатель'))
         self._loading_settings = False
+
+    def edit_shared_dns(self):
+        dialog = DnsDialog(self, replace(self._dns_draft, remote=self.dns_edit.text().strip()))
+        if self._exec_profile_dialog(dialog):
+            self._dns_draft = dialog.selection
+            self.dns_edit.setText(dialog.selection.remote)
 
     def save_settings(self) -> None:
         http_port = int(self.http_port_spin.value())
@@ -827,8 +846,18 @@ class MainWindow(ConnectionsUi, ChromeMainWindow):
             auto_update_app=self.auto_update_check.isChecked(),
             language=str(self.language_combo.currentData()),
             custom_dns=self.dns_edit.text().strip(),
+            direct_dns=self._dns_draft.direct,
+            bootstrap_dns=self._dns_draft.bootstrap,
+            dns_strategy=self._dns_draft.strategy,
             theme=self.settings.theme,
         )
+        dns_changed = candidate.dns != self.settings.dns
+        if dns_changed:
+            try:
+                candidate.dns.validate()
+            except ValueError as exc:
+                QMessageBox.warning(self, APP_NAME, dns_error(str(exc)))
+                return
         original_ports = (first.http_port, first.socks_port, first.fixed_ports) if first else None
         configured = False
         try:
@@ -849,6 +878,8 @@ class MainWindow(ConnectionsUi, ChromeMainWindow):
         self.controller.settings = self.settings
         self._sync_windows_startup()
         self.status_caption_label.setText(tr('Настройки сохранены.'))
+        if dns_changed:
+            self._offer_dns_restart()
 
     def _remember_theme(self, name: str) -> None:
         previous = self.settings.theme
@@ -1272,16 +1303,24 @@ class MainWindow(ConnectionsUi, ChromeMainWindow):
         profile = self.current_profile()
         if not profile:
             return
-        uses = [v for v in self.controller.views() if v.connection.profile_id == profile.id]
+        uses = [v for v in self.controller.views() if v.connection.profile_id == profile.id
+                or profile.id in v.connection.fallback_profile_ids or (v.runtime and v.runtime.profile_id == profile.id)]
         if any(v.status not in {'offline', 'error'} or self.controller.entries[v.connection.id].manager is not None for v in uses):
             QMessageBox.information(self, APP_NAME, tr('Сначала отключите подключения, использующие этот профиль.'))
             return
         text = tr('Удалить профиль {0}?', profile.name)
-        if uses:
+        if any(view.connection.profile_id == profile.id for view in uses):
             text += tr('\nДля связанных окон потребуется выбрать новый профиль.')
+        if any(profile.id in view.connection.fallback_profile_ids for view in uses):
+            text += tr('\nПрофиль также исчезнет из списка резервных.')
         if QMessageBox.question(self, tr('Удалить профиль'), text) == QMessageBox.StandardButton.Yes:
             for view in uses:
-                self.controller.configure(view.connection.id, profile_id='', auto_connect=False)
+                if profile.id in view.connection.fallback_profile_ids:
+                    ids = [key for key in view.connection.fallback_profile_ids if key != profile.id]
+                    self.controller.configure(view.connection.id, fallback_profile_ids=ids,
+                                              failover_enabled=view.connection.failover_enabled and bool(ids))
+                else:
+                    self.controller.configure(view.connection.id, profile_id='', auto_connect=False)
             self.store.delete_profile(profile.id)
             self._load_profiles()
 

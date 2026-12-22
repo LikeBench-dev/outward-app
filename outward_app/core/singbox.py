@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import filecmp
+import ipaddress
 import json
 import os
 import shutil
@@ -11,9 +12,9 @@ import threading
 from pathlib import Path
 from datetime import datetime
 from typing import Any
-from urllib.parse import urlparse
 
 from outward_app.core.connections import ParsedConnection
+from outward_app.core.dns import DnsSettings, dns_servers_from_text, server_config
 from outward_app.paths import app_data_dir, app_dir, bundled_dir, config_path, log_path, previous_log_path, sing_box_sessions_path
 
 
@@ -33,35 +34,6 @@ def decode_process_output(data: bytes) -> str:
     return data.decode(errors="replace").strip()
 
 
-def dns_servers_from_text(custom_dns: str) -> list[str]:
-    servers = []
-    for item in custom_dns.replace(";", ",").replace("\n", ",").split(","):
-        value = item.strip()
-        if value:
-            servers.append(value)
-    return servers
-
-
-def _dns_server_config(server: str, tag: str) -> dict:
-    value = server.strip()
-    lower = value.lower()
-    if lower == "local":
-        return {"type": "local", "tag": tag}
-
-    parsed = urlparse(value)
-    if parsed.scheme:
-        dns_type = "h3" if parsed.scheme == "h3" else parsed.scheme
-        host = parsed.hostname or parsed.netloc or parsed.path
-        config = {"type": dns_type, "tag": tag, "server": host}
-        if parsed.port:
-            config["server_port"] = parsed.port
-        if dns_type in {"https", "h3"} and parsed.path and parsed.path != "/dns-query":
-            config["path"] = parsed.path
-        return config
-
-    return {"type": "udp", "tag": tag, "server": value}
-
-
 def build_dns_config(custom_dns: str = "", profile_dns: list[str] | None = None) -> dict | None:
     servers = dns_servers_from_text(custom_dns)
     if not servers and profile_dns:
@@ -71,7 +43,7 @@ def build_dns_config(custom_dns: str = "", profile_dns: list[str] | None = None)
 
     return {
         "servers": [
-            _dns_server_config(server, f"custom-dns-{index}")
+            server_config(server, f"custom-dns-{index}")
             for index, server in enumerate(servers)
         ],
         "final": "custom-dns-0",
@@ -170,6 +142,8 @@ def build_wireguard_endpoint(wireguard: dict) -> dict:
     }
     if wireguard.get("mtu"):
         endpoint["mtu"] = wireguard["mtu"]
+    if wireguard.get('listen_port'):
+        endpoint['listen_port'] = wireguard['listen_port']
     return endpoint
 
 
@@ -210,11 +184,32 @@ def write_config(config: dict, path: Path | None = None) -> None:
 
 
 def build_session_config(connection: ParsedConnection, *, http_port: int = 0, socks_port: int = 0,
-                         custom_dns: str = "", interface: str = "", system: bool = False,
+                         custom_dns: str | DnsSettings = "", interface: str = "", system: bool = False,
                          local_routes: list[str] | None = None) -> dict:
     """Generate both modes from one protocol implementation, using sing-box 1.13 fields."""
+    from outward_app.core.wireguard import allowed_networks, routable_networks, covers, is_full_tunnel
+    options = custom_dns if isinstance(custom_dns, DnsSettings) else None
+    if options:
+        options.validate()
+        custom_dns = options.remote
+    wg = connection.data if connection.protocol == 'wireguard' else None
+    # WG DNS belongs to its private network and takes precedence over global defaults.
+    selected_dns = ','.join(wg.get('dns', [])) if wg and wg.get('dns') else custom_dns
+    split = bool(wg and not is_full_tunnel(wg))
+    if wg:
+        if not selected_dns:
+            if split:
+                raise ValueError('WireGuard: укажите DNS внутри AllowedIPs в конфигурации профиля')
+            selected_dns = '1.1.1.1' if covers(wg, '1.1.1.1') else '2606:4700:4700::1111'
+        for value in dns_servers_from_text(selected_dns):
+            try:
+                host = server_config(value, 'wireguard').get('server')
+                if not host or not covers(wg, host):
+                    raise ValueError()
+            except ValueError:
+                raise ValueError('WireGuard: DNS должен быть IP-адресом внутри AllowedIPs') from None
     config = build_sing_box_config(connection, http_port or 1080, socks_port or 1081,
-                                   custom_dns or ("1.1.1.1" if system else ""))
+                                   selected_dns or ("1.1.1.1" if system and not split else ""))
     config["route"]["auto_detect_interface"] = not bool(interface)
     if interface:
         config["route"]["default_interface"] = interface
@@ -222,29 +217,66 @@ def build_session_config(connection: ParsedConnection, *, http_port: int = 0, so
     dns = config.setdefault("dns", {"servers": [], "final": "bootstrap-dns"})
     # Typed DNS servers already use a direct dialer. Detouring to an empty direct outbound
     # passes `check` but fails during module startup in sing-box 1.13.
-    bootstrap = {"type": "https", "tag": "bootstrap-dns", "server": "1.1.1.1"}
+    bootstrap = server_config(options.bootstrap if options else DnsSettings().bootstrap,
+                              'bootstrap-dns', require_ip=True)
+    for server in dns['servers']:
+        if server['type'] == 'local':
+            if system:
+                raise ValueError("Для системного VPN укажите DNS-сервер вместо local")
+        else:
+            server['detour'] = 'proxy'
+    dns['servers'].append(bootstrap)
     if interface:
-        bootstrap["bind_interface"] = interface
-    dns["servers"].append(bootstrap)
-    config["route"]["default_domain_resolver"] = "bootstrap-dns"
-    for server in dns["servers"]:
-        if server["tag"] != "bootstrap-dns" and server["type"] != "local":
-            server["detour"] = "proxy"
+        bootstrap['bind_interface'] = interface
+    dns['independent_cache'] = True
+    direct = 'bootstrap-dns'
+    if options and options.direct:
+        direct = 'direct-dns'
+        resolver = server_config(options.direct, direct)
+        resolver['domain_resolver'] = 'bootstrap-dns'
+        if interface:
+            resolver['bind_interface'] = interface
+        dns['servers'].append(resolver)
+    config['route']['default_domain_resolver'] = direct
+    strategy = options.strategy if options else ''
+    if options and not wg:
+        # HTTP/SOCKS can carry a hostname all the way to the proxy. Resolve it here instead.
+        config['route']['rules'] = [{'action': 'resolve', 'server': dns['final']}]
+        config['outbounds'][0]['domain_resolver'] = {'server': direct, 'strategy': strategy}
+    if wg:
+        # Only the remote peer needs bootstrap DNS before WG is established.
+        # Resource names, including implicit dialer lookups, belong to tunnel DNS.
+        config['endpoints'][0]['domain_resolver'] = {'server': direct, 'strategy': strategy or 'prefer_ipv4'}
+        config['route']['default_domain_resolver'] = dns['final']
+        # Reject uncovered proxy requests explicitly; never fall back to direct.
+        config['route']['rules'] = [
+            {'action': 'resolve', 'server': config['dns']['final']},
+            {'ip_cidr': [str(route) for route in routable_networks(wg)], 'action': 'route', 'outbound': 'proxy'},
+            {'action': 'reject'},
+        ]
+        families = {route.version for route in routable_networks(wg)}
+        if len(families) == 1:
+            config['dns']['strategy'] = 'ipv4_only' if 4 in families else 'ipv6_only'
     if system:
         if not interface:
             raise ValueError("Не удалось определить внешний сетевой интерфейс")
-        for server in dns["servers"]:
-            if server["tag"] != "bootstrap-dns":
-                if server["type"] == "local":
-                    raise ValueError("Для системного VPN укажите DNS-сервер вместо local")
-                server["detour"] = "proxy"
         config["inbounds"] = [{
             "type": "tun", "tag": "system-tun", "interface_name": "OutwardVPN",
             "address": ["172.29.255.1/30", "fdfe:dcba:9876::1/126"],
             "mtu": 1500, "auto_route": True, "strict_route": True, "stack": "mixed",
             "route_exclude_address": local_routes or [],
         }]
-        config["route"]["rules"] = [{"action": "sniff"}, {"protocol": "dns", "action": "hijack-dns"}]
+        config["route"]["rules"] = [{"action": "sniff"}, {"protocol": "dns", "action": "hijack-dns"}] + config['route'].get('rules', [])
+        if wg:
+            if split:
+                # Capture every selected prefix, even an unusable family: the
+                # routing guard rejects it rather than leaking it outside TUN.
+                config['inbounds'][0]['route_address'] = [str(route) for route in allowed_networks(wg)]
+            # Exact profile routes must not be overridden by broad LAN exclusions.
+            config['inbounds'][0]['route_exclude_address'] = [
+                value for value in (local_routes or []) if not any(
+                    ipaddress.ip_network(value).version == route.version and ipaddress.ip_network(value).overlaps(route)
+                    for route in allowed_networks(wg) if split or route.prefixlen > 0)]
     return config
 
 
@@ -730,6 +762,8 @@ class SingBoxManager:
     def stop(self, ports: list[int] | None = None) -> None:
         process = self.process
         if not process:
+            if self.config_file is not None:
+                self.config_file.unlink(missing_ok=True)
             return
         if process.poll() is None:
             from outward_app.core.windows_process import request_graceful_stop
@@ -757,6 +791,8 @@ class SingBoxManager:
             wait_for_ports_to_close(ports_to_close)
         self.process = None
         self.ports = []
+        if self.config_file is not None:
+            self.config_file.unlink(missing_ok=True)
 
     def is_running(self) -> bool:
         return bool(self.process and self.process.poll() is None)

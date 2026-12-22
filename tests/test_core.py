@@ -37,14 +37,14 @@ VLESS_LINK = (
 SHADOWSOCKS_LINK = "ss://YWVzLTI1Ni1nY206c2VjcmV0@example.net:8388#SSMain"
 WIREGUARD_CONFIG = """
 [Interface]
-PrivateKey = privatekey=
-Address = 10.2.0.2/32
+PrivateKey = AQIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyA=
+Address = 10.2.0.2/32, fd00::2/128
 DNS = 1.1.1.1
 MTU = 1408
 
 [Peer]
-PublicKey = publickey=
-PresharedKey = preshared=
+PublicKey = AgMEBQYHCAkKCwwNDg8QERITFBUWFxgZGhscHR4fICE=
+PresharedKey = AwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8gISI=
 Endpoint = wg.example.com:51820
 AllowedIPs = 0.0.0.0/0, ::/0
 PersistentKeepalive = 25
@@ -85,7 +85,7 @@ class CoreTests(unittest.TestCase):
         self.assertEqual(parsed.protocol, "wireguard")
         self.assertEqual(parsed.server, "wg.example.com")
         self.assertEqual(parsed.port, 51820)
-        self.assertEqual(parsed.data["address"], ["10.2.0.2/32"])
+        self.assertEqual(parsed.data["address"], ["10.2.0.2/32", "fd00::2/128"])
         self.assertEqual(parsed.data["peers"][0]["allowed_ips"], ["0.0.0.0/0", "::/0"])
         self.assertEqual(parsed.data["peers"][0]["persistent_keepalive_interval"], 25)
 

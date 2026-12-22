@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from contextlib import nullcontext
 import json
 import os
 import socket
@@ -211,11 +212,11 @@ def _headers(sock: socket.socket, deadline=None) -> bytes:
 PROBE_TARGETS = ("https://www.gstatic.com/generate_204", "https://cp.cloudflare.com/generate_204")
 
 
-def probe_route(http_port: int | None, cancel=None) -> int:
-    """TLS-verified request through THIS proxy, or the OS path without environment proxies."""
+def probe_route(http_port: int | None, cancel=None, *, targets=PROBE_TARGETS) -> int:
+    """Require an HTTP response through this route; HTTPS also verifies TLS."""
     errors = []
     deadline = time.monotonic() + 12
-    for target in PROBE_TARGETS:
+    for target in targets:
         if cancel and cancel.is_set():
             raise InterruptedError("Подключение отменено")
         url = urlsplit(target)
@@ -223,11 +224,14 @@ def probe_route(http_port: int | None, cancel=None) -> int:
         if started >= deadline:
             break
         try:
-            address = ("127.0.0.1", http_port) if http_port else (url.hostname, 443)
-            connection = socket.create_connection(address, timeout=min(4, deadline - started)) if http_port else _route_socket(url.hostname, 443, deadline, cancel)
+            port = url.port or (80 if url.scheme == 'http' else 443)
+            host_header = f'[{url.hostname}]' if ':' in url.hostname else url.hostname
+            authority = f'{host_header}:{port}'
+            address = ("127.0.0.1", http_port) if http_port else (url.hostname, port)
+            connection = socket.create_connection(address, timeout=min(4, deadline - started)) if http_port else _route_socket(url.hostname, port, deadline, cancel)
             with connection as raw:
                 if http_port:
-                    raw.sendall(f"CONNECT {url.hostname}:443 HTTP/1.1\r\nHost: {url.hostname}:443\r\n\r\n".encode("ascii"))
+                    raw.sendall(f"CONNECT {authority} HTTP/1.1\r\nHost: {authority}\r\n\r\n".encode("ascii"))
                     response = _headers(raw, deadline).split(b"\r\n", 1)[0].split()
                     if len(response) < 2 or response[1] != b"200":
                         raise OSError("Прокси не установил соединение с контрольным сервером")
@@ -235,9 +239,11 @@ def probe_route(http_port: int | None, cancel=None) -> int:
                 if remaining <= 0:
                     raise TimeoutError('Истекло время проверки маршрута')
                 raw.settimeout(min(4, remaining))
-                with ssl.create_default_context().wrap_socket(raw, server_hostname=url.hostname) as secured:
+                transport = ssl.create_default_context().wrap_socket(raw, server_hostname=url.hostname) if url.scheme == 'https' else nullcontext(raw)
+                with transport as secured:
                     secured.settimeout(min(4, max(.001, deadline - time.monotonic())))
-                    secured.sendall(f"HEAD {url.path or '/'} HTTP/1.1\r\nHost: {url.hostname}\r\nConnection: close\r\n\r\n".encode("ascii"))
+                    resource = (url.path or '/') + ('?' + url.query if url.query else '')
+                    secured.sendall(f"HEAD {resource} HTTP/1.1\r\nHost: {authority}\r\nConnection: close\r\n\r\n".encode("ascii"))
                     response = _headers(secured, deadline).split(b"\r\n", 1)[0].split()
                     if len(response) < 2 or not 200 <= int(response[1]) < 400:
                         raise OSError("Контрольный сервер вернул ошибку")
@@ -245,3 +251,14 @@ def probe_route(http_port: int | None, cancel=None) -> int:
         except (OSError, ValueError) as exc:
             errors.append(type(exc).__name__)
     raise OSError("Нет ответа через подключение. Проверьте сервер и DNS. " + ", ".join(errors))
+
+
+def profile_probe(connection, target='', default=probe_route):
+    if connection.protocol != 'wireguard':
+        return default
+    from outward_app.core.wireguard import validate_probe
+    target = validate_probe(connection.data, target)
+    if not target:
+        return default
+    from functools import partial
+    return partial(probe_route, targets=(target,))

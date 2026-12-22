@@ -16,8 +16,9 @@ from outward_app.core.browser import open_url_with_proxy
 from outward_app.core.connections import sanitize_connection_error
 from outward_app.core.sessions import SessionController
 from outward_app.ui.connection_card import ConnectionsDashboard
-from outward_app.ui.connection_dialog import ConnectionDialog
+from outward_app.ui.connection_dialog import ConnectionDialog, FailoverDialog
 from outward_app.ui.dialogs import LaunchSitesDialog
+from outward_app.ui.dns_dialog import DnsDialog
 
 
 class SessionEvents(QObject):
@@ -41,6 +42,7 @@ class ConnectionsUi:
         self._pending_reconfigure = {}
         self._pending_remove = set()
         self._browser_starts = set()
+        self._last_system_profile = ''
         self._log_connection = self.controller.collection.windows[0].id if self.controller.collection.windows else "system"
         self._closing = False
         self._close_ready = False
@@ -143,6 +145,15 @@ class ConnectionsUi:
         self.dashboard.update_view(view)
         self._refresh_auto_connect_list()
         key = view.connection.id
+        if key == 'system':
+            if view.status == 'connected' and view.runtime:
+                profile_id = view.runtime.profile_id
+                if (profile_id != view.connection.profile_id and profile_id != self._last_system_profile
+                        and self.tray_icon):
+                    self.tray_icon.showMessage(APP_NAME, tr('Выбран резервный профиль «{0}».', view.runtime.profile_name))
+                self._last_system_profile = profile_id
+            elif view.status in {'offline', 'error'}:
+                self._last_system_profile = ''
         if view.status == "connected" and key in self._browser_starts:
             self._browser_starts.discard(key)
             if view.connection.kind == "window" and view.connection.auto_open_browser:
@@ -220,6 +231,40 @@ class ConnectionsUi:
         else:
             self._configure_connection(connection_id, **changes)
 
+    def edit_failover(self):
+        connection = self._view('system').connection
+        dialog = FailoverDialog(self, connection, self.profiles, self._make_switch)
+        if self._exec_profile_dialog(dialog):
+            enabled, ids = dialog.toggle.isChecked(), dialog.selected_ids()
+            if enabled != connection.failover_enabled or ids != connection.fallback_profile_ids:
+                self._configure_connection('system', failover_enabled=enabled, fallback_profile_ids=ids)
+
+    def edit_connection_dns(self, connection_id):
+        view = self._view(connection_id)
+        if not view:
+            return
+        dialog = DnsDialog(self, self.settings.dns, view.connection)
+        if not self._exec_profile_dialog(dialog) or dialog.selection == view.connection.dns_override:
+            return
+        if self._configure_connection(connection_id, dns_override=dialog.selection):
+            self._offer_dns_restart(connection_id)
+
+    def _offer_dns_restart(self, connection_id=None):
+        active = {'connected', 'connecting', 'preparing', 'reconnecting'}
+        targets = {v.connection.id: v.generation for v in self.controller.views()
+                   if v.status in active
+                   and (v.connection.id == connection_id if connection_id else v.connection.dns_override is None)}
+        if not targets:
+            return
+        question = (tr('Переподключиться сейчас, чтобы применить DNS?') if connection_id else
+                    tr('Переподключить активные подключения с общим DNS ({0})?', len(targets)))
+        question += '\n\n' + tr('Текущие соединения прервутся. Если выбрать «Нет», DNS изменится при следующем подключении.')
+        if QMessageBox.question(self, APP_NAME, question) == QMessageBox.StandardButton.Yes:
+            for view in self.controller.views():
+                key = view.connection.id
+                if targets.get(key) == view.generation and view.status in active:
+                    self.controller.stop(key, restart=True)
+
     def connection_menu(self, connection_id):
         view = self._view(connection_id)
         if not view:
@@ -229,6 +274,13 @@ class ConnectionsUi:
         edit = menu.addAction(tr('Сменить профиль') if connection_id == "system" else tr('Профиль и порты…'))
         edit.triggered.connect(lambda: self.edit_connection(connection_id))
         edit.setEnabled(view.status not in {"preparing", "connecting", "stopping"})
+        if connection_id == 'system':
+            failover = menu.addAction(tr('Резервные профили…'))
+            failover.triggered.connect(self.edit_failover)
+            failover.setEnabled(view.status in {'offline', 'error', 'connected'})
+        dns = menu.addAction(tr('Настройки DNS…'))
+        dns.triggered.connect(lambda: self.edit_connection_dns(connection_id))
+        dns.setEnabled(view.status not in {'preparing', 'connecting', 'stopping'})
         auto = menu.addAction(tr('Автоподключение с Windows'))
         auto.setCheckable(True)
         auto.setChecked(view.connection.auto_connect)

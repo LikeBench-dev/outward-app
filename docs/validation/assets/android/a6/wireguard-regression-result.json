@@ -1,0 +1,18 @@
+{
+  "protocol": "wireguard",
+  "passed": true,
+  "markers": {
+    "tcp": 2,
+    "udp": 1,
+    "private_dns": 1,
+    "dns": 9,
+    "dns_failure": 0
+  },
+  "invalid_credentials_rejected": true,
+  "background_restart": true,
+  "os_vpn_removed": true,
+  "profile_snapshot": true,
+  "selected_profile_widget": true,
+  "retry_after_error": true,
+  "cancel_during_verification": true
+}
