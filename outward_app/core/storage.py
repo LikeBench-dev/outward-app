@@ -5,9 +5,11 @@ import os
 import shutil
 import tempfile
 import threading
+from dataclasses import asdict
 from pathlib import Path
 
 from outward_app.core.models import AppSettings, ConnectionCollection, ConnectionProfile, normalize_language, normalize_theme, utc_now_iso
+from outward_app.core.profile_layout import ProfileLayout
 from outward_app.paths import connections_path, profiles_path, settings_path
 
 STORE_LOCK = threading.RLock()
@@ -35,33 +37,53 @@ class JsonStore:
         self.settings_file = settings_file or settings_path()
         self.connections_file = connections_file or (profiles_file.parent / "connections.json" if profiles_file else connections_path())
 
-    def load_profiles(self) -> list[ConnectionProfile]:
+    def _profile_data(self) -> dict:
         if not self.profiles_file.exists():
-            return []
-        data = json.loads(self.profiles_file.read_text(encoding="utf-8"))
-        return [ConnectionProfile.from_dict(item) for item in data.get("profiles", [])]
+            return {}
+        return json.loads(self.profiles_file.read_text(encoding="utf-8"))
 
-    def save_profiles(self, profiles: list[ConnectionProfile]) -> None:
-        self.profiles_file.parent.mkdir(parents=True, exist_ok=True)
-        data = {"profiles": [profile.to_dict() for profile in profiles]}
+    def load_profiles(self) -> list[ConnectionProfile]:
+        return [ConnectionProfile.from_dict(item) for item in self._profile_data().get("profiles", [])]
+
+    def load_profile_layout(self, profiles: list[ConnectionProfile]) -> ProfileLayout:
+        return ProfileLayout.from_dict(self._profile_data().get("layout"), profiles)
+
+    def save_profile_layout(self, layout: ProfileLayout) -> None:
         with STORE_LOCK:
+            data = self._profile_data()
+            data["layout"] = asdict(layout)
             atomic_write_json(self.profiles_file, data)
 
-    def upsert_profile(self, profile: ConnectionProfile) -> list[ConnectionProfile]:
+    def save_profiles(self, profiles: list[ConnectionProfile]) -> None:
         with STORE_LOCK:
-            return self._upsert_profile(profile)
+            self._write_profiles(self._profile_data(), profiles)
 
-    def _upsert_profile(self, profile: ConnectionProfile) -> list[ConnectionProfile]:
-        profiles = self.load_profiles()
-        for index, item in enumerate(profiles):
-            if item.id == profile.id:
-                profile.updated_at = utc_now_iso()
-                profiles[index] = profile
-                break
-        else:
-            profiles.insert(0, profile)
-        self.save_profiles(profiles)
-        return profiles
+    def _write_profiles(self, data, profiles):
+        data["profiles"] = [profile.to_dict() for profile in profiles]
+        if "layout" in data:
+            data["layout"] = asdict(ProfileLayout.from_dict(data["layout"], profiles))
+        atomic_write_json(self.profiles_file, data)
+
+    def upsert_profile(self, profile: ConnectionProfile, *, group_id: str = "") -> list[ConnectionProfile]:
+        with STORE_LOCK:
+            data = self._profile_data()
+            profiles = [ConnectionProfile.from_dict(item) for item in data.get("profiles", [])]
+            for index, item in enumerate(profiles):
+                if item.id == profile.id:
+                    profile.updated_at = utc_now_iso()
+                    profiles[index] = profile
+                    break
+            else:
+                profiles.insert(0, profile)
+                if group_id:
+                    layout = ProfileLayout.from_dict(data.get("layout"), profiles)
+                    group = next((g for g in layout.groups if g.id == group_id), None)
+                    if group is None:
+                        raise ValueError("Unknown profile group")
+                    layout.move([profile.id], group)
+                    data["layout"] = asdict(layout)
+            self._write_profiles(data, profiles)
+            return profiles
 
     def delete_profile(self, profile_id: str) -> list[ConnectionProfile]:
         with STORE_LOCK:

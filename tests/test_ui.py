@@ -16,6 +16,7 @@ from PySide6.QtWidgets import QAbstractButton, QApplication, QDialog, QMenu, QPu
 
 from outward_app.core.models import AppSettings, ConnectionCollection, ConnectionProfile, RuntimeState
 from outward_app.core.countries import country_options
+from outward_app.core.profile_layout import ProfileLayout
 from outward_app.ui import main_window as ui
 from outward_app.ui.app import apply_fluent_theme
 from outward_app.ui.dialogs import LaunchSitesDialog, ProfileDialog
@@ -39,6 +40,13 @@ class MemoryStore:
 
     def load_profiles(self):
         return self.profiles
+
+    def load_profile_layout(self, profiles):
+        return ProfileLayout.from_dict(getattr(self, 'layout', None), profiles)
+
+    def save_profile_layout(self, layout):
+        from dataclasses import asdict
+        self.layout = asdict(layout)
 
     def save_settings(self, settings):
         pass

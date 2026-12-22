@@ -26,12 +26,12 @@ from outward_app.core.connections import ParsedConnection, parse_connection, san
 from outward_app.core.countries import country_options, guess_country_code, normalize_country_code
 from outward_app.core.models import ConnectionProfile
 from outward_app.ui.country_flags import country_icon
-from outward_app.ui.widgets import CloseButton, PlusBadge, ElidedLabel
+from outward_app.ui.widgets import CloseButton, PlusBadge, ElidedLabel, SelectCombo
 from outward_app.core.wireguard import MAX_CONFIG_BYTES, is_full_tunnel, validate_probe
 
 
 class ProfileDialog(QDialog):
-    def __init__(self, parent=None, profile: ConnectionProfile | None = None) -> None:
+    def __init__(self, parent=None, profile: ConnectionProfile | None = None, *, groups=()) -> None:
         super().__init__(parent)
         self.setWindowTitle(tr('Изменить профиль') if profile else tr('Новый профиль'))
         self.setModal(True)
@@ -200,6 +200,22 @@ class ProfileDialog(QDialog):
         for label, code in self.country_options:
             self.country_combo.addItem(country_icon(code), label, code)
         layout.addWidget(self.country_combo)
+
+        self.group_combo = None
+        if groups and profile is None:
+            label = QLabel(tr('Группа (необязательно)'))
+            label.setObjectName('fieldLabel')
+            self.group_combo = SelectCombo()
+            self.group_combo.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
+            self.group_combo.setAccessibleName(label.text())
+            self.group_combo.currentTextChanged.connect(self.group_combo.setToolTip)
+            label.setBuddy(self.group_combo)
+            self.group_combo.addItem(tr('Без группы'), '')
+            for group in groups:
+                self.group_combo.addItem(group.name, group.id)
+                self.group_combo.setItemData(self.group_combo.count() - 1, group.name, Qt.ItemDataRole.ToolTipRole)
+            layout.addWidget(label)
+            layout.addWidget(self.group_combo)
 
         actions = QHBoxLayout()
         actions.setSpacing(12)

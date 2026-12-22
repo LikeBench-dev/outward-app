@@ -1,4 +1,5 @@
 from __future__ import annotations
+from copy import deepcopy
 from dataclasses import replace
 from pathlib import Path
 import re
@@ -18,6 +19,8 @@ from outward_app.core.countries import guess_country_code, normalize_country_cod
 from outward_app.core.models import AppSettings, ConnectionProfile, RuntimeState
 from outward_app.core.singbox import SingBoxManager, append_log_entry, build_sing_box_config, choose_proxy_ports, find_sing_box, stop_managed_sing_box_processes, tail_log, write_config
 from outward_app.core.storage import JsonStore
+from outward_app.core.profile_layout import PIN_LIMIT
+from outward_app.ui import profile_groups
 from outward_app.core.updater import UpdateCheckResult, UpdateManager, UpdateRelease
 from outward_app.paths import asset_path
 from outward_app.ui.dialogs import LaunchSitesDialog, ProfileDialog
@@ -240,7 +243,14 @@ class MainWindow(ConnectionsUi, ChromeMainWindow):
 
         profile_title = QLabel(tr('ПРОФИЛИ ПОДКЛЮЧЕНИЯ'))
         profile_title.setObjectName('sectionTitle')
-        side_layout.addWidget(profile_title)
+        profile_heading = QHBoxLayout()
+        profile_heading.setSpacing(4)
+        profile_heading.addWidget(profile_title, 1)
+        self.profiles_button = profile_groups.icon_button('sliders', tr('Настройки профилей подключения'))
+        self.profiles_button.setCheckable(True)
+        self.profiles_button.clicked.connect(lambda: self._set_route('home' if self._route == 'profiles' else 'profiles'))
+        profile_heading.addWidget(self.profiles_button)
+        side_layout.addLayout(profile_heading)
 
         self.empty_profiles = QFrame()
         self.empty_profiles.setObjectName('emptyProfiles')
@@ -262,11 +272,14 @@ class MainWindow(ConnectionsUi, ChromeMainWindow):
         side_layout.addWidget(self.empty_profiles, 1)
 
         self.profile_list = QListWidget()
+        self.profile_list.setObjectName('profileList')
+        self.profile_list.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         self.profile_list.setAccessibleName(tr('Профили подключения'))
         self.profile_list.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
         self.profile_list.customContextMenuRequested.connect(self._show_profile_context_menu)
         self.profile_list.currentItemChanged.connect(self._sync_profile_buttons)
-        self.profile_list.itemDoubleClicked.connect(lambda _item: self.connect_profile())
+        self.profile_list.itemDoubleClicked.connect(
+            lambda item: self.connect_profile() if item.data(Qt.ItemDataRole.UserRole) else None)
         side_layout.addWidget(self.profile_list, 1)
 
         self.edit_button = QPushButton(tr('Изменить'), sidebar)
@@ -315,6 +328,8 @@ class MainWindow(ConnectionsUi, ChromeMainWindow):
         self.settings_page = QWidget()
         self.settings_page.setObjectName('settingsRoute')
         self.routes.addWidget(self.settings_page)
+        self.profiles_page = profile_groups.ProfileGroupsPage(self)
+        self.routes.addWidget(self.profiles_page)
         settings_layout = QVBoxLayout(self.settings_page)
         settings_layout.setContentsMargins(0, 0, 0, 0)
         settings_layout.setSpacing(14)
@@ -455,10 +470,14 @@ class MainWindow(ConnectionsUi, ChromeMainWindow):
             button.style().polish(button)
 
     def _set_route(self, route: str) -> None:
-        if route not in {'home', 'settings'}:
+        routes = ('home', 'settings', 'profiles')
+        if route not in routes:
             raise ValueError(tr('Неизвестная страница'))
         self._route = route
-        self.routes.setCurrentIndex(0 if route == 'home' else 1)
+        self.routes.setCurrentIndex(routes.index(route))
+        self.profiles_button.setChecked(route == 'profiles')
+        if route == 'profiles':
+            self.profiles_page.refresh()
         self.settings_button.setChecked(route == 'settings')
         self.settings_button.setProperty('selected', 'true' if route == 'settings' else 'false')
         self.settings_button.style().unpolish(self.settings_button)
@@ -913,6 +932,10 @@ class MainWindow(ConnectionsUi, ChromeMainWindow):
 
     def _on_theme_changed(self, name: str) -> None:
         self.theme_selector.set_theme(name)
+        self.profiles_button.setIcon(profile_groups.icon('sliders'))
+        self._refresh_sidebar()
+        if self._route == 'profiles':
+            self.profiles_page.refresh()
         cursor = self.log_view.textCursor()
         anchor, position = cursor.anchor(), cursor.position()
         scroll = self.log_view.verticalScrollBar()
@@ -1146,26 +1169,116 @@ class MainWindow(ConnectionsUi, ChromeMainWindow):
 
 
     def _load_profiles(self) -> None:
+        self.profiles = self.store.load_profiles()
+        self.profile_layout = self.store.load_profile_layout(self.profiles)
+        self._saved_layout = deepcopy(self.profile_layout)
+        self._refresh_sidebar()
+        if self._route == 'profiles':
+            self.profiles_page.refresh()
+        self._sync_connections_profiles()
+
+    def save_profile_layout(self, *, collapse_only=False) -> bool:
+        try:
+            self.store.save_profile_layout(self.profile_layout)
+        except (OSError, ValueError):
+            self.profile_layout = deepcopy(self._saved_layout)
+            QMessageBox.warning(self, APP_NAME, tr('Не удалось сохранить настройки профилей.'))
+            saved = False
+        else:
+            self._saved_layout = deepcopy(self.profile_layout)
+            if collapse_only:
+                return True
+            saved = True
+        self._refresh_sidebar()
+        if self._route == 'profiles':
+            self.profiles_page.refresh()
+        return saved
+
+    def _refresh_sidebar(self):
         current = self.current_profile()
         current_id = current.id if current else None
-        self.profiles = self.store.load_profiles()
+        offset = self.profile_list.verticalScrollBar().value()
+        self.profile_list.blockSignals(True)
         self.profile_list.clear()
-        for profile in self.profiles:
+        profiles = {profile.id: profile for profile in self.profiles}
+        layout = self.profile_layout
+        first = None
+
+        def append(key, hidden=False):
+            nonlocal first
+            profile = profiles[key]
             item = QListWidgetItem()
             item.setData(Qt.ItemDataRole.UserRole, profile.id)
             item.setToolTip(profile.server or profile.name)
             item.setSizeHint(QSize(184, 48))
             self.profile_list.addItem(item)
             self.profile_list.setItemWidget(item, self._profile_item_widget(profile))
+            item.setHidden(hidden)
+            if first is None and not hidden:
+                first = item
             if current_id and profile.id == current_id:
                 self.profile_list.setCurrentItem(item)
-        if self.profiles and self.profile_list.currentRow() < 0:
-            self.profile_list.setCurrentRow(0)
+
+        for key in layout.pinned:
+            append(key)
+        if layout.pinned and len(layout.pinned) < len(profiles):
+            divider = QFrame()
+            divider.setObjectName('pinDivider')
+            self._sidebar_section(divider, 8)
+        for group in [*layout.groups, layout.ungrouped]:
+            keys = [key for key in group.profiles if key not in layout.pinned]
+            if not keys:
+                continue
+            if layout.groups:
+                self._group_header(group, len(keys))
+            for key in keys:
+                append(key, bool(layout.groups) and group.collapsed)
+        if first is not None and self.profile_list.currentRow() < 0:
+            self.profile_list.setCurrentItem(first)
+        self.profile_list.blockSignals(False)
+        self.profile_list.verticalScrollBar().setValue(offset)
         has_profiles = bool(self.profiles)
         self.empty_profiles.setVisible(not has_profiles)
         self.profile_list.setVisible(has_profiles)
         self.add_button.setVisible(has_profiles)
         self._sync_profile_buttons()
+
+    def _sidebar_section(self, widget, height):
+        item = QListWidgetItem()
+        item.setFlags(Qt.ItemFlag.NoItemFlags)
+        item.setSizeHint(QSize(184, height))
+        self.profile_list.addItem(item)
+        self.profile_list.setItemWidget(item, widget)
+
+    def _group_header(self, group, count):
+        name = group.name or tr('Без группы')
+        button = QPushButton()
+        button.setObjectName('groupHeader')
+        button.setAccessibleName(name)
+        button.setToolTip(name)
+        button.setCheckable(True)
+        button.setChecked(not group.collapsed)
+        row = QHBoxLayout(button)
+        row.setContentsMargins(4, 0, 4, 0)
+        arrow = QLabel()
+        arrow.setPixmap(profile_groups.icon('right' if group.collapsed else 'down').pixmap(16, 16))
+        title = ElidedLabel(name)
+        title.setObjectName('settingLabel')
+        for label in (arrow, title):
+            label.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
+            row.addWidget(label)
+        row.setStretch(1, 1)
+        start = self.profile_list.count() + 1
+
+        def toggle(expanded):
+            group.collapsed = not expanded
+            if self.save_profile_layout(collapse_only=True):
+                arrow.setPixmap(profile_groups.icon('down' if expanded else 'right').pixmap(16, 16))
+                for index in range(start, start + count):
+                    self.profile_list.item(index).setHidden(group.collapsed)
+
+        button.clicked.connect(toggle)
+        self._sidebar_section(button, 34)
 
     def _profile_item_widget(self, profile: ConnectionProfile) -> QWidget:
         row = QFrame()
@@ -1173,7 +1286,8 @@ class MainWindow(ConnectionsUi, ChromeMainWindow):
         row.setProperty('selected', 'false')
         layout = QHBoxLayout(row)
         layout.setContentsMargins(0, 0, 8, 0)
-        layout.setSpacing(8)
+        pinned = profile.id in self.profile_layout.pinned
+        layout.setSpacing(4 if pinned else 8)
 
         accent = QFrame()
         accent.setObjectName('profileAccent')
@@ -1192,10 +1306,12 @@ class MainWindow(ConnectionsUi, ChromeMainWindow):
         copy.addWidget(name)
         copy.addWidget(protocol)
         layout.addLayout(copy, 1)
+        if pinned:
+            layout.addWidget(profile_groups.pin_badge())
         menu_button = MenuButton()
         menu_button.setObjectName('profileMenuButton')
         menu_button.setFixedSize(24, 28)
-        menu_button.setToolTip(tr('Изменить или удалить профиль'))
+        menu_button.setToolTip(tr('Действия с профилем {0}', profile.name))
         menu_button.setAccessibleName(tr('Действия с профилем {0}', profile.name))
         menu_button.clicked.connect(lambda _checked=False: self._open_profile_menu(profile.id, menu_button))
         layout.addWidget(menu_button)
@@ -1205,7 +1321,7 @@ class MainWindow(ConnectionsUi, ChromeMainWindow):
         for index in range(self.profile_list.count()):
             item = self.profile_list.item(index)
             widget = self.profile_list.itemWidget(item)
-            if widget is None:
+            if widget is None or not item.data(Qt.ItemDataRole.UserRole):
                 continue
             widget.setProperty('selected', 'true' if item is self.profile_list.currentItem() else 'false')
             widget.style().unpolish(widget)
@@ -1221,7 +1337,7 @@ class MainWindow(ConnectionsUi, ChromeMainWindow):
         return guess_country_code(profile.name, profile.remark, profile.server)
     def _show_profile_context_menu(self, position) -> None:
         item = self.profile_list.itemAt(position)
-        if item is None or self.connect_thread is not None or self.disconnect_thread is not None:
+        if not item or not item.data(Qt.ItemDataRole.UserRole) or self.connect_thread is not None or self.disconnect_thread is not None:
             return
         self.profile_list.setCurrentItem(item)
         self._profile_menu(self.profile_list.mapToGlobal(position))
@@ -1237,9 +1353,19 @@ class MainWindow(ConnectionsUi, ChromeMainWindow):
                 break
 
     def _profile_menu(self, position) -> None:
+        profile = self.current_profile()
+        if not profile:
+            return
         menu = QMenu(self)
-        edit_action = QAction(tr('Изменить'), menu)
-        delete_action = QAction(tr('Удалить'), menu)
+        pinned = profile.id in self.profile_layout.pinned
+        pin = menu.addAction(profile_groups.icon('unpin' if pinned else 'pin'),
+                             tr('Открепить') if pinned else tr('Закрепить'))
+        if not pinned and len(self.profile_layout.pinned) >= PIN_LIMIT:
+            pin.setEnabled(False)
+            pin.setText(tr('Закрепить (максимум {0})', PIN_LIMIT))
+        pin.triggered.connect(lambda: self._toggle_pin(profile.id))
+        edit_action = QAction(profile_groups.icon('edit'), tr('Изменить'), menu)
+        delete_action = QAction(profile_groups.icon('delete'), tr('Удалить'), menu)
         edit_action.setEnabled(self.edit_button.isEnabled())
         delete_action.setEnabled(self.delete_button.isEnabled())
         edit_action.triggered.connect(self.edit_profile)
@@ -1250,12 +1376,18 @@ class MainWindow(ConnectionsUi, ChromeMainWindow):
             menu.exec(position)
         finally:
             menu.deleteLater()
+
+    def _toggle_pin(self, key):
+        self.profile_layout.toggle_pin(key)
+        self.save_profile_layout()
+        if key in self.profile_layout.pinned:
+            self.profile_list.scrollToTop()
+
     def _sync_profile_buttons(self) -> None:
         selected = self.current_profile() is not None
         self.edit_button.setEnabled(selected)
         self.delete_button.setEnabled(selected)
         self._refresh_profile_item_selection()
-        self._sync_connections_profiles()
 
 
 
@@ -1285,9 +1417,14 @@ class MainWindow(ConnectionsUi, ChromeMainWindow):
             overlay.deleteLater()
 
     def add_profile(self) -> None:
-        dialog = ProfileDialog(self)
+        dialog = ProfileDialog(self, groups=self.profile_layout.groups)
         if self._exec_profile_dialog(dialog):
-            self.store.upsert_profile(dialog.build_profile())
+            group_id = dialog.group_combo.currentData() if dialog.group_combo else ''
+            try:
+                self.store.upsert_profile(dialog.build_profile(), group_id=group_id)
+            except (OSError, ValueError):
+                QMessageBox.warning(self, APP_NAME, tr('Не удалось сохранить профиль.'))
+                return
             self._load_profiles()
 
     def edit_profile(self) -> None:

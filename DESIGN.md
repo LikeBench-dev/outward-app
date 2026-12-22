@@ -113,6 +113,8 @@ Controls and profile rows generally have 4px corners; panels have 8px corners. S
 
 ## Components
 
+The sliders button beside the profile heading opens the profile groups route. In the sidebar, show up to five pinned rows first, once each, with a filled theme-aware pin. Group headers toggle independently. In the organizer, keep pinned profiles in their actual groups with the same badge. Six-dot handles reorder groups or profiles, with Alt+Up/Down as a keyboard alternative. The optional group selector follows the country selector in the new profile form only when groups exist.
+
 Reuse `objectName` styles and existing construction patterns before adding another visual variant:
 
 - Actions: `primaryButton`, `primaryButtonWide`, `outlineButton`, `ghostButton`, `successButton`, `dangerButton`, `iconButton`.

@@ -94,7 +94,7 @@ QLabel#metricValue {
     font-size: 16px;
     font-weight: 700;
 }
-QFrame#statusPanel, QFrame#metricCard, QFrame#settingsCard, QFrame#updatePanel, QFrame#profileDialogPanel {
+QFrame#statusPanel, QFrame#metricCard, QFrame#settingsCard, QFrame#updatePanel, QFrame#profileDialogPanel, QFrame#groupCard {
     background: $panel;
     border: 1px solid $border;
     border-radius: 8px;
@@ -205,6 +205,21 @@ QListWidget#fallbackList::item:selected, QListWidget#fallbackList::item:hover {
 QListWidget#autoConnectList::item:disabled {
     color: $muted;
 }
+QListWidget#profileList::item { min-height: 0; }
+QWidget#groupRows, QFrame#groupLine, QFrame#pinDivider {
+    background: transparent;
+    border: none;
+}
+QCheckBox#profileChoice { background: transparent; padding-left: 4px; }
+QCheckBox#profileChoice::indicator { width: 15px; height: 15px; }
+QCheckBox#profileChoice::indicator:unchecked { border: 1px solid $muted; border-radius: 2px; }
+QCheckBox#profileChoice::indicator:checked { background: $primary; border: 1px solid $primary; border-radius: 2px; }
+QFrame#groupLine, QFrame#pinDivider, QCheckBox#profileChoice { border-top: 1px solid $border; }
+QFrame#groupLine:hover, QCheckBox#profileChoice:hover, QCheckBox#profileChoice:focus { background: $hover; }
+QFrame#dropMarker { background: $accent; }
+QLabel#profileGrip { border: 1px solid transparent; border-radius: 4px; }
+QLabel#profileGrip:focus { border-color: $focus; }
+QFrame#groupCard QPushButton#outlineButton { padding: 5px 10px; font-weight: 600; }
 QFrame#profileRow {
     background: transparent;
     border: none;
@@ -405,13 +420,15 @@ QPushButton#iconButton {
     padding: 0;
     font-size: 16px;
 }
-QPushButton#profileMenuButton {
+QPushButton#groupHeader, QPushButton#profileMenuButton {
     background: transparent;
     border: 1px solid transparent;
     color: $muted;
     padding: 0;
     font-size: 18px;
 }
+QPushButton#profileMenuButton:checked { background: $selection; }
+QPushButton#groupHeader:hover, QPushButton#groupHeader:focus,
 QPushButton#profileMenuButton:hover, QPushButton#profileMenuButton:focus {
     background: $hover;
     border-color: $accent;

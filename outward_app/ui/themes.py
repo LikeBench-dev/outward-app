@@ -22,7 +22,7 @@ THEME_COLORS = {
         "success_surface": "#20352C",
         "danger_bg": "#B42318", "danger_hover": "#C93228", "danger_pressed": "#981B13",
         "on_danger": "#FFFFFF", "scrollbar": "#626262", "scrollbar_hover": "#858585",
-        "overlay": "rgba(0, 0, 0, 150)",
+        "overlay": "rgba(0, 0, 0, 150)", "pin": "#7194B5",
     },
     "light": {
         "canvas": "#F5F5F4", "sidebar": "#EBEBE9", "panel": "#FFFFFF",
@@ -37,7 +37,7 @@ THEME_COLORS = {
         "success_surface": "#E8F3EC",
         "danger_bg": "#B42318", "danger_hover": "#981B13", "danger_pressed": "#7F170F",
         "on_danger": "#FFFFFF", "scrollbar": "#85857F", "scrollbar_hover": "#62625E",
-        "overlay": "rgba(0, 0, 0, 70)",
+        "overlay": "rgba(0, 0, 0, 70)", "pin": "#406585",
     },
 }
 
