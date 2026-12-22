@@ -1,4 +1,0 @@
-<resources>
-    <string name="app_name" translatable="false">Outward</string>
-    <string name="widget_description">Подключить или отключить VPN выбранного профиля</string>
-</resources>

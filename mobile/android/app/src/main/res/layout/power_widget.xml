@@ -1,5 +1,0 @@
-<ImageButton xmlns:android="http://schemas.android.com/apk/res/android"
-    android:id="@+id/widget_root" android:layout_width="match_parent" android:layout_height="match_parent"
-    android:minWidth="48dp" android:minHeight="48dp" android:padding="12dp" android:scaleType="centerInside"
-    android:src="@drawable/ic_widget_power" android:background="@drawable/widget_off" android:contentDescription="@string/widget_description"
-    android:focusable="true" android:importantForAccessibility="yes" />
